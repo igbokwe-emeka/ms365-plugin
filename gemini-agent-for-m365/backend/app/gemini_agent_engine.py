@@ -351,6 +351,60 @@ def _extract_interactions_function_calls(data: dict[str, Any]) -> list[dict[str,
     return [c for c in calls if c["name"]]
 
 
+_BUDGET_NOTE = (
+    "Tool budget reached. Do not request more tools. Answer now using only the results already returned, "
+    "and say which parts you could not verify."
+)
+
+
+def _interactions_text(data: dict[str, Any]) -> str:
+    """Return the model's answer text from one Interactions response.
+
+    Reads `outputs[]` when present, otherwise `steps[]` (never both, so text is not duplicated),
+    and keeps only text parts: thought / reasoning parts must not leak into the answer.
+    """
+
+    def _is_answer_text(part: Any) -> bool:
+        return isinstance(part, dict) and part.get("type", "text") == "text" and bool(part.get("text"))
+
+    outputs = data.get("outputs") or []
+    if outputs:
+        return "".join(str(o["text"]) for o in outputs if _is_answer_text(o)).strip()
+    parts: list[str] = []
+    for step in data.get("steps", []) or []:
+        if isinstance(step, dict) and step.get("type") == "model_output":
+            parts.extend(str(p["text"]) for p in step.get("content", []) or [] if _is_answer_text(p))
+    return "".join(parts).strip()
+
+
+def _is_interaction_id_error(resp: Any) -> bool:
+    """True when a 4xx is about `previous_interaction_id` (expired / not found), not about the payload."""
+    if resp.status_code == 404:
+        return True
+    body = str(getattr(resp, "text", "") or "").lower()
+    return resp.status_code == 400 and "interaction" in body and ("previous" in body or "not found" in body)
+
+
+def _reads_summary(recorder: ToolExecutionRecorder | None) -> str:
+    refs = [c.ref for c in (recorder.cells_read if recorder else [])]
+    return ", ".join(refs[:20]) if refs else "none"
+
+
+async def _post_interaction(client: Any, url: str, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
+    """POST a follow-up; retry once on a transient (5xx / network) failure."""
+    for attempt in range(2):
+        try:
+            r = await client.post(url, headers=headers, json=payload)
+            if r.status_code >= 500 and attempt == 0:
+                continue
+            r.raise_for_status()
+            return r.json()
+        except httpx.TransportError:
+            if attempt == 1:
+                raise
+    raise RuntimeError("unreachable")
+
+
 async def _call_gemini_agent(
     settings: dict[str, Any],
     session_id: str,
@@ -361,6 +415,9 @@ async def _call_gemini_agent(
     Invoke GeminiAgent via Vertex AI v1beta1 Interactions API
     with server-side stateful memory (`store: true` + `previous_interaction_id`)
     and a bounded multi-step function-calling loop (`function_call` -> `function_result`).
+
+    The session's interaction id is persisted only when the turn ends in model text, so a failed
+    turn never leaves the session chained to an interaction that is still waiting for tool results.
     """
     project = (settings.get("gcp_project") or "").strip()
     location = (settings.get("gcp_location") or "global").strip()
@@ -372,108 +429,117 @@ async def _call_gemini_agent(
     host = "aiplatform.googleapis.com" if location == "global" else f"{location}-aiplatform.googleapis.com"
     url = f"https://{host}/v1beta1/projects/{project}/locations/{location}/interactions"
     tools_payload = _interactions_tool_declarations() if recorder is not None else None
+    label = f"gemini_agent:{project}/{model_name}" + (f" ({agent_id})" if agent_id else "")
+    notes: list[str] = []
+    ungrounded = False
 
-    try:
-        token = await asyncio.to_thread(_get_gcp_access_token)
-        prev_id = get_session_interaction_id(session_id)
-        payload: dict[str, Any] = {
+    def _base(input_value: Any, prev: str | None, with_tools: bool) -> dict[str, Any]:
+        body: dict[str, Any] = {
             "model": model_name,
-            "system_instruction": SYSTEM_INSTRUCTIONS,
-            "input": full_prompt,
+            "system_instruction": SYSTEM_INSTRUCTIONS,  # resent every call: not assumed to be inherited
+            "input": input_value,
             "store": True,
             "generation_config": {"temperature": 0.2},
         }
-        if prev_id:
-            payload["previous_interaction_id"] = prev_id
-        if tools_payload:
-            payload["tools"] = tools_payload
+        if prev:
+            body["previous_interaction_id"] = prev
+        if with_tools and tools_payload:
+            body["tools"] = tools_payload
+        return body
 
+    try:
+        token = await asyncio.to_thread(_get_gcp_access_token)
+        prev_id = get_session_interaction_id(session_id) or None
         headers = {
             "Authorization": f"Bearer {token}",
             "X-Goog-User-Project": project,
             "Content-Type": "application/json",
         }
         async with httpx.AsyncClient(timeout=120.0) as client:
-            r = await client.post(url, headers=headers, json=payload)
-            # If previous_interaction_id expired/invalid, cleanly retry fresh without losing the turn
-            if r.status_code in (400, 404) and prev_id:
-                payload.pop("previous_interaction_id", None)
-                r = await client.post(url, headers=headers, json=payload)
-            # If this Interactions model/project rejects tools, retry cleanly without tools
-            if r.status_code == 400 and "tools" in payload:
-                payload.pop("tools", None)
+            r = await client.post(url, headers=headers, json=_base(full_prompt, prev_id, True))
+            # 1) Expired / unknown previous interaction: start a fresh chain (memory reset, say so).
+            if prev_id and r.status_code in (400, 404) and _is_interaction_id_error(r):
+                prev_id = None
+                notes.append("Server-side conversation memory had expired; this turn started a new chain.")
+                r = await client.post(url, headers=headers, json=_base(full_prompt, None, True))
+            # 2) Tool schema rejected: keep memory, drop tools, and flag the answer as ungrounded.
+            if r.status_code == 400 and tools_payload:
                 tools_payload = None
-                r = await client.post(url, headers=headers, json=payload)
+                ungrounded = True
+                notes.append(
+                    "Live document tools were rejected by the GeminiAgent endpoint, so this answer is "
+                    "NOT grounded in live reads of the open file."
+                )
+                r = await client.post(url, headers=headers, json=_base(full_prompt, prev_id, False))
             r.raise_for_status()
             data = r.json()
+            interaction_id = str(data.get("id") or "") or None
 
-            new_interaction_id = data.get("id")
-            if new_interaction_id:
-                set_session_interaction_id(session_id, str(new_interaction_id))
-
-            # Bounded multi-step function-calling loop chained via previous_interaction_id
-            for _step in range(MAX_TOOL_STEPS):
-                if recorder is None or not tools_payload:
-                    break
+            # Bounded multi-step function-calling loop chained via previous_interaction_id.
+            steps_done = 0
+            while recorder is not None and tools_payload:
                 fn_calls = _extract_interactions_function_calls(data)
                 if not fn_calls:
                     break
-                tool_results = []
+                tool_results: list[dict[str, Any]] = []
                 for fc in fn_calls:
                     res = await recorder.execute(fc["name"], fc["args"])
                     tool_results.append(
-                        {
-                            "type": "function_result",
-                            "call_id": fc["call_id"],
-                            "name": fc["name"],
-                            "result": res,
-                        }
+                        {"type": "function_result", "call_id": fc["call_id"], "name": fc["name"], "result": res}
                     )
-                followup: dict[str, Any] = {
-                    "model": model_name,
-                    "input": tool_results,
-                    "tools": tools_payload,
-                    "store": True,
-                    "generation_config": {"temperature": 0.2},
-                }
-                if new_interaction_id:
-                    followup["previous_interaction_id"] = str(new_interaction_id)
-                r = await client.post(url, headers=headers, json=followup)
-                r.raise_for_status()
-                data = r.json()
-                if data.get("id"):
-                    new_interaction_id = data["id"]
-                    set_session_interaction_id(session_id, str(new_interaction_id))
+                steps_done += 1
+                last_step = steps_done >= MAX_TOOL_STEPS
+                if last_step:
+                    # Final step: no tools offered, so the model must answer with what it has.
+                    tool_results.append({"type": "text", "text": _BUDGET_NOTE})
+                    notes.append(f"Tool budget of {MAX_TOOL_STEPS} steps reached; the answer uses the reads made so far.")
+                try:
+                    data = await _post_interaction(
+                        client, url, headers, _base(tool_results, interaction_id, not last_step)
+                    )
+                except Exception as exc:
+                    logger.warning("GeminiAgent tool-loop follow-up failed: %s", exc)
+                    return _partial_result(
+                        f"The model call failed after {steps_done} tool step(s) ({type(exc).__name__}), "
+                        "so no final answer was generated.",
+                        recorder,
+                        notes,
+                    ), f"{label} (partial)"
+                interaction_id = str(data.get("id") or "") or interaction_id
+                if last_step:
+                    break
 
-        text_parts: list[str] = []
-        for step in data.get("steps", []):
-            if step.get("type") == "model_output":
-                for part in step.get("content", []) or []:
-                    if isinstance(part, dict) and part.get("text"):
-                        text_parts.append(str(part["text"]))
-        # Fallback if outputs[] format is returned
-        for out_item in data.get("outputs", []) or []:
-            if isinstance(out_item, dict) and out_item.get("text"):
-                text_parts.append(str(out_item["text"]))
+        joined = _interactions_text(data)
+        if not joined:
+            if _extract_interactions_function_calls(data):
+                return _partial_result(
+                    "The model kept requesting tools after the step budget and gave no final answer.",
+                    recorder,
+                    notes,
+                ), f"{label} (partial)"
+            return None, "GeminiAgent returned empty response"
 
-        joined = "".join(text_parts).strip()
-        label = f"gemini_agent:{project}/{model_name} ({agent_id})"
-        parsed = _extract_json_block(joined)
-        if parsed:
-            parsed.setdefault("shared_metrics_updates", {})
-            parsed["shared_metrics_updates"]["last_interaction_id"] = new_interaction_id or ""
-            return parsed, label
-        if joined:
-            return {
-                "content": joined,
-                "citations": [],
-                "actions": [],
-                "shared_metrics_updates": {"last_interaction_id": new_interaction_id or ""},
-            }, label
-        return None, "GeminiAgent returned empty response"
+        if interaction_id:
+            set_session_interaction_id(session_id, interaction_id)
+        parsed = _extract_json_block(joined) or {"content": joined, "citations": [], "actions": []}
+        if notes:
+            parsed["content"] = "> " + "\n> ".join(notes) + "\n\n" + str(parsed.get("content", ""))
+        if ungrounded:
+            parsed["_ungrounded"] = True
+            label = f"{label} (no live tools)"
+        parsed.setdefault("shared_metrics_updates", {})
+        parsed["shared_metrics_updates"]["last_interaction_id"] = interaction_id or ""
+        return parsed, label
     except Exception as exc:
         logger.warning("GeminiAgent Interactions API failed: %s", exc)
         return None, f"GeminiAgent error ({type(exc).__name__})"
+
+
+def _partial_result(reason: str, recorder: ToolExecutionRecorder | None, notes: list[str]) -> dict[str, Any]:
+    """An honest, action-free result when the tool loop could not finish (no session id is persisted)."""
+    lines = [f"### Answer incomplete\n\n{reason}", f"Cells/sections read this turn: {_reads_summary(recorder)}."]
+    lines += [f"> {n}" for n in notes]
+    return {"content": "\n\n".join(lines), "citations": [], "actions": [], "_ungrounded": True}
 
 
 async def _generate(client: Any, **kwargs: Any) -> Any:
@@ -704,7 +770,7 @@ async def _call_gemini_enterprise(
                 return parsed, label
             if joined.strip():
                 return {"content": joined.strip(), "citations": [], "actions": []}, label
-            return None, "Gemini Enterprise returned empty response — fell back to GeminiAgent Sandbox Engine"
+            return None, "Gemini Enterprise returned empty response"
     except Exception as exc:
         logger.warning("Gemini Enterprise :streamAssist failed: %s", exc)
         return None, f"Gemini Enterprise error ({type(exc).__name__}) — fell back to GeminiAgent Sandbox Engine"
@@ -1695,6 +1761,8 @@ async def run_gemini_agent_turn(
     # Email bodies and uploaded files are third-party text that can carry prompt-injection
     # ("set Assumptions!C6 to 3"). When a live model saw any of it this turn, nothing auto-applies.
     untrusted_in_context = is_live_model and _has_untrusted_content(host_app, context, all_snapshots, docs)
+    # Answers produced without live tool reads (tools rejected, loop interrupted) never auto-apply.
+    ungrounded_answer = bool(result_dict.pop("_ungrounded", False))
 
     # Normalize proposed actions & apply risk-tiered Step-by-Step vs Automatic policy (CBRE Req #11 & #13)
     norm_actions: list[ProposedAction] = []
@@ -1718,6 +1786,7 @@ async def run_gemini_agent_turn(
             and within_auto_cap
             and (act_type == "excel_audit_formulas" or has_edits)
             and not untrusted_in_context
+            and not ungrounded_answer
         )
         try:
             norm_actions.append(

@@ -287,6 +287,8 @@ async def test_gemini_agent_interactions_tool_loop_chains_function_results(monke
     assert requests_seen[1]["previous_interaction_id"] == "inter-step-1"
     assert requests_seen[1]["input"][0]["type"] == "function_result"
     assert requests_seen[1]["input"][0]["call_id"] == "call-42"
-    assert saved_ids == ["inter-step-1", "inter-step-2"]
+    # Only the interaction that ended in text is persisted (no dangling function_call chain).
+    assert saved_ids == ["inter-step-2"]
+    assert all("system_instruction" in r for r in requests_seen)
     assert len(recorder.cells_read) == 1
     assert recorder.cells_read[0].ref == "Inputs!B2"

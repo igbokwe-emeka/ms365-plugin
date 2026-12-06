@@ -1,0 +1,19 @@
+{
+  "name": "sobi-for-m365",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Sobi (Gemini at Work) for Microsoft 365 — Excel, PowerPoint, Word, and Outlook Add-in Suite + Cross-App Orchestration Server + Interactive 4-App Simulator",
+  "scripts": {
+    "dev": "bash ./start.sh",
+    "dev:https": "bash ./start.sh --https",
+    "setup:macos-excel": "bash ./scripts/setup-macos-excel-sideload.sh",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build:frontend": "npm --prefix frontend run build",
+    "test:backend": "cd backend && uv run pytest -v --ignore=tests/test_live_gemini_agent_sobi.py",
+    "test:live": "cd backend && uv run pytest tests/test_live_gemini_agent_sobi.py -v -s",
+    "test:e2e": "npm --prefix frontend run test:e2e",
+    "record:walkthrough": "cd frontend && node e2e/record-excel-walkthrough.mjs",
+    "record:excel-web": "cd frontend && node e2e/record-real-excel-web-walkthrough.mjs",
+    "typecheck": "npm --prefix frontend run typecheck"
+  }
+}

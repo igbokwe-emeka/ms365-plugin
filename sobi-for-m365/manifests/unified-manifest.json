@@ -1,0 +1,130 @@
+{
+  "$schema": "https://developer.microsoft.com/en-us/json-schemas/teams/v1.19/MicrosoftTeams.schema.json",
+  "manifestVersion": "1.19",
+  "id": "8e4c7f12-9a3b-4c5d-a8e1-2f6b0c9d4e71",
+  "version": "1.0.0",
+  "name": {
+    "short": "Sobi for Microsoft 365",
+    "full": "Gemini Agent (Sobi) for Microsoft 365 — Excel, PowerPoint, Word & Outlook"
+  },
+  "developer": {
+    "name": "Google Cloud · Gemini Agent (Sobi)",
+    "websiteUrl": "https://cloud.google.com/vertex-ai",
+    "privacyUrl": "https://cloud.google.com/terms/cloud-privacy-notice",
+    "termsOfUseUrl": "https://cloud.google.com/terms"
+  },
+  "description": {
+    "short": "Work without the window shuffle. Gemini Agent (Sobi) works inside Excel, PowerPoint, Word, and Outlook.",
+    "full": "Gemini Agent (Sobi) embeds directly into Excel, PowerPoint, Word, and Outlook with one shared cross-app stateful Interactions conversation (igbokwe-gemini), reviewable edits (cell diffs, Word Tracked Changes, slide previews, Outlook draft-only compose), reusable SKILL.md workflows, and enterprise zero-data-retention guardrails."
+  },
+  "icons": {
+    "outline": "https://localhost:3000/icons/sobi-outline-32.png",
+    "color": "https://localhost:3000/icons/sobi-color-192.png"
+  },
+  "accentColor": "#1A73E8",
+  "authorization": {
+    "permissions": {
+      "resourceSpecific": []
+    }
+  },
+  "extensions": [
+    {
+      "requirements": {
+        "scopes": ["workbook", "document", "presentation", "mail"]
+      },
+      "runtimes": [
+        {
+          "id": "SobiTaskPaneRuntime",
+          "type": "general",
+          "code": {
+            "page": "https://localhost:3000/taskpane.html"
+          },
+          "lifetime": "short",
+          "actions": [
+            {
+              "id": "OpenSobiTaskPane",
+              "type": "openPage",
+              "view": "SobiSidebarView",
+              "pinnable": true,
+              "multiselect": false
+            }
+          ]
+        }
+      ],
+      "ribbons": [
+        {
+          "contexts": ["workbook", "document", "presentation"],
+          "tabs": [
+            {
+              "builtInTabId": "TabHome",
+              "groups": [
+                {
+                  "id": "SobiHomeGroup",
+                  "label": "Sobi",
+                  "icons": [
+                    { "size": 16, "url": "https://localhost:3000/icons/sobi-16.png" },
+                    { "size": 32, "url": "https://localhost:3000/icons/sobi-32.png" },
+                    { "size": 80, "url": "https://localhost:3000/icons/sobi-80.png" }
+                  ],
+                  "controls": [
+                    {
+                      "id": "SobiOpenButton",
+                      "type": "button",
+                      "label": "Ask Sobi",
+                      "supertip": {
+                        "title": "Open Sobi for Microsoft 365",
+                        "description": "Launch the Sobi contextual sidebar with shared cross-app memory, live formulas, tracked changes, slide editing, and Skills."
+                      },
+                      "icons": [
+                        { "size": 16, "url": "https://localhost:3000/icons/sobi-16.png" },
+                        { "size": 32, "url": "https://localhost:3000/icons/sobi-32.png" },
+                        { "size": 80, "url": "https://localhost:3000/icons/sobi-80.png" }
+                      ],
+                      "actionId": "OpenSobiTaskPane"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "contexts": ["mailRead", "mailCompose", "meetingDetailsOrganizer"],
+          "tabs": [
+            {
+              "builtInTabId": "TabDefault",
+              "groups": [
+                {
+                  "id": "SobiOutlookGroup",
+                  "label": "Sobi",
+                  "controls": [
+                    {
+                      "id": "SobiOutlookOpenButton",
+                      "type": "button",
+                      "label": "Sobi Mail & Calendar",
+                      "supertip": {
+                        "title": "Open Sobi for Outlook",
+                        "description": "Triage threads, find calendar slots, and draft replies into Outlook's native compose pane."
+                      },
+                      "icons": [
+                        { "size": 16, "url": "https://localhost:3000/icons/sobi-16.png" },
+                        { "size": 32, "url": "https://localhost:3000/icons/sobi-32.png" },
+                        { "size": 80, "url": "https://localhost:3000/icons/sobi-80.png" }
+                      ],
+                      "actionId": "OpenSobiTaskPane"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "validDomains": [
+    "localhost:3000",
+    "localhost:5173",
+    "127.0.0.1:8787"
+  ]
+}

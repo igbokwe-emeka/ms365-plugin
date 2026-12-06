@@ -1,0 +1,24 @@
+# macOS
+.DS_Store
+
+# Node / Frontend
+node_modules/
+dist/
+test-results/
+.voiceover_cache/
+.voiceover_excel_web_cache/
+
+# Python / Backend
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+sobi-for-m365/backend/data/*.db
+sobi-for-m365/backend/data/exports/
+
+# Local secrets & TLS certs
+.env
+.env.*
+sobi-for-m365/certs/*.pem
+sobi-for-m365/certs/*.key
+sobi-for-m365/certs/*.srl

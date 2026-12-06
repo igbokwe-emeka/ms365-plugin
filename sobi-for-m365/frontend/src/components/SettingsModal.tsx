@@ -1,0 +1,329 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { CheckCircle2, Cloud, Download, Shield, FileCheck2, X } from 'lucide-react';
+import { sobiApi } from '../api/client';
+import type { AuditEvent, GeminiAgentStatus, ProviderMode, ProviderSettings } from '../types/sobi';
+
+interface SettingsModalProps {
+  open: boolean;
+  settings: ProviderSettings;
+  onClose: () => void;
+  onSave: (settings: ProviderSettings) => Promise<void>;
+}
+
+export const SettingsModal: React.FC<SettingsModalProps> = ({ open, settings, onClose, onSave }) => {
+  const ref = useRef<HTMLDialogElement>(null);
+  const [tab, setTab] = useState<'cloud' | 'deploy' | 'audit'>('cloud');
+  const [form, setForm] = useState<ProviderSettings>(settings);
+  const [saving, setSaving] = useState(false);
+  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
+  const [agentStatus, setAgentStatus] = useState<GeminiAgentStatus | null>(null);
+
+  useEffect(() => {
+    setForm(settings);
+  }, [settings]);
+
+  useEffect(() => {
+    const dlg = ref.current;
+    if (!dlg) return;
+    if (open && !dlg.open) {
+      dlg.showModal();
+      sobiApi.getAuditLog().then(setAuditEvents).catch(() => {});
+      sobiApi.getGeminiAgentStatus().then(setAgentStatus).catch(() => {});
+    }
+    if (!open && dlg.open) dlg.close();
+  }, [open]);
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      await onSave(form);
+      sobiApi.getGeminiAgentStatus().then(setAgentStatus).catch(() => {});
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <dialog
+      ref={ref}
+      className="sobi-dialog"
+      onCancel={(e) => {
+        e.preventDefault();
+        onClose();
+      }}
+      onClick={(e) => {
+        if (e.target === ref.current) onClose();
+      }}
+    >
+      <div className="dialog-inner">
+        <header className="dialog-header">
+          <div>
+            <h2 style={{ margin: 0, fontSize: 15.5, display: 'flex', alignItems: 'center', gap: 7 }}>
+              <Cloud size={16} color="var(--sobi-blue)" aria-hidden="true" />
+              Gemini Agent (Sobi) · Cloud, Deployment &amp; Governance
+            </h2>
+            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+              Powered by Gemini Agent (Sobi) in GCP project <code>igbokwe-gemini</code> with stateful Interactions API, Vertex AI, or Local Sandbox.
+            </div>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close Settings">
+            <X size={16} />
+          </button>
+        </header>
+
+        <div style={{ display: 'flex', gap: 8, padding: '10px 18px 0', borderBottom: '1px solid var(--border-subtle)' }}>
+          <button
+            type="button"
+            className={`btn btn-sm ${tab === 'cloud' ? 'btn-primary' : 'btn-ghost'}`}
+            onClick={() => setTab('cloud')}
+          >
+            Cloud Backend
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${tab === 'deploy' ? 'btn-primary' : 'btn-ghost'}`}
+            onClick={() => setTab('deploy')}
+          >
+            Install in Microsoft 365
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${tab === 'audit' ? 'btn-primary' : 'btn-ghost'}`}
+            onClick={() => {
+              setTab('audit');
+              sobiApi.getAuditLog().then(setAuditEvents).catch(() => {});
+            }}
+          >
+            Audit Log ({auditEvents.length})
+          </button>
+        </div>
+
+        <div className="dialog-body">
+          {tab === 'cloud' && (
+            <form id="sobi-settings-form" onSubmit={handleSave} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div className="form-field">
+                <label htmlFor="provider-select">Sobi Intelligence Provider</label>
+                <select
+                  id="provider-select"
+                  className="form-input"
+                  value={form.provider}
+                  onChange={(e) => setForm({ ...form, provider: e.target.value as ProviderMode })}
+                >
+                  <option value="gemini_agent">Gemini Agent (Sobi) — Stateful Interactions API (igbokwe-gemini)</option>
+                  <option value="sobi_demo">Sobi Sandbox &amp; Demo Engine (Instant — Offline Deterministic)</option>
+                  <option value="vertex_ai">Google Cloud Vertex AI (Enterprise ADC · Zero Data Retention)</option>
+                  <option value="gemini_api">Google Gemini API (Direct API Key)</option>
+                </select>
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="model-select">Gemini Agent (Sobi) Model</label>
+                <select
+                  id="model-select"
+                  className="form-input"
+                  value={form.model}
+                  onChange={(e) => setForm({ ...form, model: e.target.value })}
+                >
+                  <option value="gemini-3.8-flash">gemini-3.8-flash (Recommended — Fast Sobi Reasoning &amp; Multi-Tab Excel)</option>
+                  <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview (Deep Financial Modeling, Audit &amp; VBA Modernisation)</option>
+                  <option value="gemini-4-argon">gemini-4-argon (Next-Gen Sobi Reasoning)</option>
+                  <option value="gemini-2.5-pro">gemini-2.5-pro (Vertex AI / Direct API)</option>
+                </select>
+              </div>
+
+              {form.provider === 'gemini_api' && (
+                <div className="form-field">
+                  <label htmlFor="api-key">Gemini API Key</label>
+                  <input
+                    id="api-key"
+                    type="password"
+                    className="form-input"
+                    placeholder="AIza..."
+                    value={form.gemini_api_key}
+                    onChange={(e) => setForm({ ...form, gemini_api_key: e.target.value })}
+                  />
+                </div>
+              )}
+
+              {(form.provider === 'gemini_agent' || form.provider === 'vertex_ai') && (
+                <>
+                  <div className="form-field">
+                    <label htmlFor="gcp-proj">Google Cloud Project ID</label>
+                    <input
+                      id="gcp-proj"
+                      className="form-input"
+                      placeholder="igbokwe-gemini"
+                      value={form.gcp_project}
+                      onChange={(e) => setForm({ ...form, gcp_project: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-field">
+                    <label htmlFor="gcp-loc">Region / Location</label>
+                    <input
+                      id="gcp-loc"
+                      className="form-input"
+                      placeholder={form.provider === 'gemini_agent' ? 'global' : 'us-central1'}
+                      value={form.gcp_location}
+                      onChange={(e) => setForm({ ...form, gcp_location: e.target.value })}
+                    />
+                  </div>
+                </>
+              )}
+
+              {form.provider === 'gemini_agent' && (
+                <>
+                  <div className="form-field">
+                    <label htmlFor="sobi-agent-id">Gemini Agent (Sobi) Resource ID</label>
+                    <input
+                      id="sobi-agent-id"
+                      className="form-input"
+                      placeholder="sobi-14297733229723831393"
+                      value={form.sobi_agent_id || ''}
+                      onChange={(e) => setForm({ ...form, sobi_agent_id: e.target.value })}
+                    />
+                  </div>
+
+                  {agentStatus && (
+                    <div
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        background: agentStatus.connected ? 'var(--sobi-teal-soft)' : 'var(--bg-subtle)',
+                        border: '1px solid var(--border-subtle)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <CheckCircle2
+                        size={15}
+                        color={agentStatus.connected ? 'var(--sobi-teal)' : 'var(--text-muted)'}
+                        style={{ flexShrink: 0 }}
+                      />
+                      <div>
+                        {agentStatus.connected ? (
+                          <>
+                            <strong>Connected to Gemini Agent (Sobi):</strong>{' '}
+                            <code>{agentStatus.project}/{agentStatus.agent_id}</code> ({agentStatus.base_agent}) · Stateful Interactions API live.
+                          </>
+                        ) : (
+                          <>
+                            <strong>Gemini Agent (Sobi) status:</strong> {agentStatus.error || 'Not verified yet'}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+
+              <div
+                style={{
+                  padding: 10,
+                  borderRadius: 8,
+                  background: 'var(--sobi-blue-soft)',
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 8,
+                  fontSize: 12,
+                }}
+              >
+                <Shield size={16} color="var(--sobi-blue)" style={{ flexShrink: 0, marginTop: 1 }} />
+                <div>
+                  <strong>Gemini Agent (Sobi) Compliance &amp; Safety Guardrails Active:</strong> Zero data retention, M365 ACL enforcement,
+                  native Word Tracked Changes, Excel sheet/cell protection, and Outlook Draft-Only compose safety.
+                </div>
+              </div>
+            </form>
+          )}
+
+          {tab === 'deploy' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <p style={{ margin: 0, fontSize: 12.5 }}>
+                Sobi for Microsoft 365 ships with production-ready Office Add-in manifests compatible with{' '}
+                <strong>Excel, PowerPoint, Word, and Outlook</strong> (Mac Desktop, Windows Desktop, and Microsoft 365 on the Web):
+              </p>
+              <div style={{ display: 'grid', gap: 8 }}>
+                <div className="connector-row">
+                  <div>
+                    <strong>Unified M365 JSON Manifest</strong>
+                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                      Deploy all 4 apps org-wide via M365 Admin Center → Integrated Apps
+                    </div>
+                  </div>
+                  <a className="btn btn-primary btn-sm" href={sobiApi.manifestDownloadUrl('unified-manifest.json')} download>
+                    <Download size={13} /> unified-manifest.json
+                  </a>
+                </div>
+                <div className="connector-row">
+                  <div>
+                    <strong>Excel, Word &amp; PowerPoint XML Manifest</strong>
+                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                      Sideload directly into Desktop Mac/Win or Office Web Add-ins
+                    </div>
+                  </div>
+                  <a className="btn btn-sm" href={sobiApi.manifestDownloadUrl('manifest-excel-word-ppt.xml')} download>
+                    <Download size={13} /> manifest-excel-word-ppt.xml
+                  </a>
+                </div>
+                <div className="connector-row">
+                  <div>
+                    <strong>Outlook Mail &amp; Calendar XML Manifest</strong>
+                    <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                      Install in Outlook Web → Get Add-ins → My Add-ins → Add from file
+                    </div>
+                  </div>
+                  <a className="btn btn-sm" href={sobiApi.manifestDownloadUrl('manifest-outlook.xml')} download>
+                    <Download size={13} /> manifest-outlook.xml
+                  </a>
+                </div>
+              </div>
+              <div style={{ fontSize: 12, padding: 10, borderRadius: 8, background: 'var(--bg-subtle)', border: '1px solid var(--border-subtle)' }}>
+                <strong>Quick Sideload Taskpane URL:</strong> <code>https://localhost:3000/taskpane.html</code> (auto-detects{' '}
+                <code>Office.context.host</code> and connects to this exact Sobi cross-app server).
+              </div>
+            </div>
+          )}
+
+          {tab === 'audit' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+              {auditEvents.length === 0 ? (
+                <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>No audit events recorded yet.</div>
+              ) : (
+                auditEvents.map((ev) => (
+                  <div key={ev.id} className="connector-row" style={{ alignItems: 'flex-start' }}>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <FileCheck2 size={13} color="var(--sobi-teal)" />
+                        <span className={`badge badge-${ev.host_app}`}>{ev.host_app.toUpperCase()}</span>
+                        <code style={{ fontSize: 11 }}>{ev.event_type}</code>
+                      </div>
+                      <div style={{ fontSize: 12 }}>{ev.summary}</div>
+                    </div>
+                    <span style={{ fontSize: 10.5, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                      {ev.created_at.slice(11, 19)} UTC
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+
+        <footer className="dialog-footer">
+          <button type="button" className="btn" onClick={onClose}>
+            Close
+          </button>
+          {tab === 'cloud' && (
+            <button type="submit" form="sobi-settings-form" className="btn btn-primary" disabled={saving}>
+              {saving ? 'Saving…' : 'Save Cloud Configuration'}
+            </button>
+          )}
+        </footer>
+      </div>
+    </dialog>
+  );
+};

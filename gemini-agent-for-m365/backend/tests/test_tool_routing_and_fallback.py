@@ -196,3 +196,97 @@ async def test_generate_runs_sync_client_off_the_event_loop() -> None:
 
     assert await engine._generate(Client(), model="m", contents=[]) == "ok"
     assert seen["thread"] != main_thread
+
+
+@pytest.mark.anyio
+async def test_gemini_agent_interactions_tool_loop_chains_function_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _call_gemini_agent executes multi-step function_call -> function_result chained via previous_interaction_id."""
+    import json
+    import httpx
+    from app.models import OfficeContextSnapshot
+    from app.office_tools import ToolExecutionRecorder
+
+    requests_seen: list[dict[str, Any]] = []
+
+    class FakeResp:
+        def __init__(self, data: dict[str, Any]) -> None:
+            self.status_code = 200
+            self._data = data
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._data
+
+    class FakeAsyncClient:
+        def __init__(self, **_: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "FakeAsyncClient":
+            return self
+
+        async def __aexit__(self, *_: Any) -> None:
+            return None
+
+        async def post(self, url: str, headers: dict[str, str], json: dict[str, Any]) -> FakeResp:  # noqa: A002
+            requests_seen.append(json)
+            if len(requests_seen) == 1:
+                return FakeResp(
+                    {
+                        "id": "inter-step-1",
+                        "outputs": [
+                            {
+                                "type": "function_call",
+                                "id": "call-42",
+                                "name": "read_range",
+                                "arguments": {"sheet": "Inputs", "range_address": "B2"},
+                            }
+                        ],
+                    }
+                )
+            return FakeResp(
+                {
+                    "id": "inter-step-2",
+                    "outputs": [
+                        {
+                            "type": "text",
+                            "text": '{"content": "Cell B2 is 42.", "citations": [], "actions": []}',
+                        }
+                    ],
+                }
+            )
+
+    monkeypatch.setattr(engine, "_get_gcp_access_token", lambda: "fake-token")
+    monkeypatch.setattr(engine, "get_session_interaction_id", lambda _sid: "")
+    saved_ids: list[str] = []
+    monkeypatch.setattr(engine, "set_session_interaction_id", lambda _sid, iid: saved_ids.append(iid))
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    async def live_caller(_sid: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        assert tool == "read_range"
+        return {"ok": True, "sheet": args["sheet"], "range_address": "Inputs!B2", "values": [[42]]}
+
+    recorder = ToolExecutionRecorder(
+        session_id="s1",
+        live_caller=live_caller,
+        active_context=OfficeContextSnapshot(host_app="excel", file_name="M.xlsx"),
+        all_snapshots={},
+    )
+    parsed, label = await engine._call_gemini_agent(
+        {"gcp_project": "demo-proj", "gcp_location": "global", "model": "gemini-3.8-flash"},
+        "s1",
+        "What is in B2?",
+        recorder=recorder,
+    )
+    assert parsed is not None
+    assert "42" in parsed["content"]
+    assert label.startswith("gemini_agent:demo-proj/gemini-3.8-flash")
+    assert len(requests_seen) == 2
+    assert "tools" in requests_seen[0]
+    assert requests_seen[1]["previous_interaction_id"] == "inter-step-1"
+    assert requests_seen[1]["input"][0]["type"] == "function_result"
+    assert requests_seen[1]["input"][0]["call_id"] == "call-42"
+    assert saved_ids == ["inter-step-1", "inter-step-2"]
+    assert len(recorder.cells_read) == 1
+    assert recorder.cells_read[0].ref == "Inputs!B2"

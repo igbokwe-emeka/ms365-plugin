@@ -293,24 +293,85 @@ async def get_gemini_agent_status(settings: dict[str, Any] | None = None) -> dic
         }
 
 
+def _lowercase_json_schema_types(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            k: (v.lower() if k == "type" and isinstance(v, str) else _lowercase_json_schema_types(v))
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_lowercase_json_schema_types(x) for x in obj]
+    return obj
+
+
+def _interactions_tool_declarations() -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "name": spec["name"],
+            "description": spec["description"],
+            "parameters": _lowercase_json_schema_types(spec["parameters"]),
+        }
+        for spec in OFFICE_TOOL_SPECS
+    ]
+
+
+def _extract_interactions_function_calls(data: dict[str, Any]) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    for item in data.get("outputs", []) or []:
+        if isinstance(item, dict) and item.get("type") == "function_call":
+            calls.append(
+                {
+                    "call_id": str(item.get("id") or item.get("call_id") or f"call-{len(calls) + 1}"),
+                    "name": str(item.get("name") or ""),
+                    "args": dict(item.get("arguments") or item.get("args") or {}),
+                }
+            )
+    if not calls:
+        for step in data.get("steps", []) or []:
+            if not isinstance(step, dict):
+                continue
+            if step.get("type") == "function_call":
+                calls.append(
+                    {
+                        "call_id": str(step.get("id") or step.get("call_id") or f"call-{len(calls) + 1}"),
+                        "name": str(step.get("name") or ""),
+                        "args": dict(step.get("arguments") or step.get("args") or {}),
+                    }
+                )
+            for part in step.get("content", []) or []:
+                if isinstance(part, dict) and part.get("type") == "function_call":
+                    calls.append(
+                        {
+                            "call_id": str(part.get("id") or part.get("call_id") or f"call-{len(calls) + 1}"),
+                            "name": str(part.get("name") or ""),
+                            "args": dict(part.get("arguments") or part.get("args") or {}),
+                        }
+                    )
+    return [c for c in calls if c["name"]]
+
+
 async def _call_gemini_agent(
     settings: dict[str, Any],
     session_id: str,
     full_prompt: str,
+    recorder: ToolExecutionRecorder | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """
     Invoke GeminiAgent via Vertex AI v1beta1 Interactions API
-    with server-side stateful memory (`store: true` + `previous_interaction_id`).
+    with server-side stateful memory (`store: true` + `previous_interaction_id`)
+    and a bounded multi-step function-calling loop (`function_call` -> `function_result`).
     """
     project = (settings.get("gcp_project") or "").strip()
     location = (settings.get("gcp_location") or "global").strip()
     model_name = (settings.get("model") or "gemini-2.5-pro").strip()
     agent_id = (settings.get("gemini_agent_id") or "").strip()
     if not project:
-        return None, "GCP Project ID not configured for GeminiAgent — fell back to local sandbox engine"
+        return None, "GCP Project ID not configured for GeminiAgent"
 
     host = "aiplatform.googleapis.com" if location == "global" else f"{location}-aiplatform.googleapis.com"
     url = f"https://{host}/v1beta1/projects/{project}/locations/{location}/interactions"
+    tools_payload = _interactions_tool_declarations() if recorder is not None else None
 
     try:
         token = await asyncio.to_thread(_get_gcp_access_token)
@@ -324,6 +385,8 @@ async def _call_gemini_agent(
         }
         if prev_id:
             payload["previous_interaction_id"] = prev_id
+        if tools_payload:
+            payload["tools"] = tools_payload
 
         headers = {
             "Authorization": f"Bearer {token}",
@@ -336,12 +399,51 @@ async def _call_gemini_agent(
             if r.status_code in (400, 404) and prev_id:
                 payload.pop("previous_interaction_id", None)
                 r = await client.post(url, headers=headers, json=payload)
+            # If this Interactions model/project rejects tools, retry cleanly without tools
+            if r.status_code == 400 and "tools" in payload:
+                payload.pop("tools", None)
+                tools_payload = None
+                r = await client.post(url, headers=headers, json=payload)
             r.raise_for_status()
             data = r.json()
 
-        new_interaction_id = data.get("id")
-        if new_interaction_id:
-            set_session_interaction_id(session_id, str(new_interaction_id))
+            new_interaction_id = data.get("id")
+            if new_interaction_id:
+                set_session_interaction_id(session_id, str(new_interaction_id))
+
+            # Bounded multi-step function-calling loop chained via previous_interaction_id
+            for _step in range(MAX_TOOL_STEPS):
+                if recorder is None or not tools_payload:
+                    break
+                fn_calls = _extract_interactions_function_calls(data)
+                if not fn_calls:
+                    break
+                tool_results = []
+                for fc in fn_calls:
+                    res = await recorder.execute(fc["name"], fc["args"])
+                    tool_results.append(
+                        {
+                            "type": "function_result",
+                            "call_id": fc["call_id"],
+                            "name": fc["name"],
+                            "result": res,
+                        }
+                    )
+                followup: dict[str, Any] = {
+                    "model": model_name,
+                    "input": tool_results,
+                    "tools": tools_payload,
+                    "store": True,
+                    "generation_config": {"temperature": 0.2},
+                }
+                if new_interaction_id:
+                    followup["previous_interaction_id"] = str(new_interaction_id)
+                r = await client.post(url, headers=headers, json=followup)
+                r.raise_for_status()
+                data = r.json()
+                if data.get("id"):
+                    new_interaction_id = data["id"]
+                    set_session_interaction_id(session_id, str(new_interaction_id))
 
         text_parts: list[str] = []
         for step in data.get("steps", []):
@@ -368,10 +470,10 @@ async def _call_gemini_agent(
                 "actions": [],
                 "shared_metrics_updates": {"last_interaction_id": new_interaction_id or ""},
             }, label
-        return None, "GeminiAgent returned empty response — fell back to GeminiAgent Sandbox Engine"
+        return None, "GeminiAgent returned empty response"
     except Exception as exc:
         logger.warning("GeminiAgent Interactions API failed: %s", exc)
-        return None, f"GeminiAgent error ({type(exc).__name__}) — fell back to GeminiAgent Sandbox Engine"
+        return None, f"GeminiAgent error ({type(exc).__name__})"
 
 
 async def _generate(client: Any, **kwargs: Any) -> Any:
@@ -1534,7 +1636,7 @@ async def run_gemini_agent_turn(
     )
 
     if provider == "gemini_agent":
-        result_dict, info = await _call_gemini_agent(settings, session_id, full_prompt)
+        result_dict, info = await _call_gemini_agent(settings, session_id, full_prompt, recorder=tool_recorder)
         if result_dict:
             provider_label = info
         else:

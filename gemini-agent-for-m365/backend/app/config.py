@@ -67,8 +67,9 @@ def _infer_default_provider() -> str:
     explicit = os.environ.get("GEMINI_AGENT_PROVIDER", "").strip()
     if explicit:
         return explicit
+    # Prefer Vertex AI (google-genai SDK) by default when GCP is configured so the live Office.js tool loop is active.
     if os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip():
-        return "gemini_agent"
+        return "vertex_ai"
     if os.environ.get("GEMINI_API_KEY", "").strip():
         return "gemini_api"
     return "local_sandbox"

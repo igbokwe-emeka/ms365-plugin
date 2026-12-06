@@ -10,6 +10,15 @@ function isLiveOfficeHost(): boolean {
   return typeof g.Office !== 'undefined' && Boolean(g.Office?.context?.host);
 }
 
+function excelApiSupported(version: string): boolean {
+  try {
+    const g = globalThis as any;
+    return Boolean(g.Office?.context?.requirements?.isSetSupported?.('ExcelApi', version));
+  } catch {
+    return false;
+  }
+}
+
 const MAX_TOOL_ROWS = 50;
 const MAX_TOOL_COLS = 20;
 
@@ -131,10 +140,11 @@ export async function executeLiveOfficeTool(
             return { ok: false, error: `Sheet '${sheetName}' not found or VeryHidden.` };
           }
           const sheetProtected = Boolean(ws.protection?.protected);
+          const checkValidation = excelApiSupported('1.8');
           const loaded = addresses.slice(0, 50).map((addr) => {
             const rng = ws.getRange(addr);
             rng.load('address,formulas,format/protection/locked');
-            rng.dataValidation.load('type,rule');
+            if (checkValidation) rng.dataValidation.load('type,rule');
             return { addr, rng };
           });
           await context.sync();
@@ -151,7 +161,7 @@ export async function executeLiveOfficeTool(
                 locked,
                 isFormula,
                 canEdit: !(sheetProtected && locked) && !isFormula,
-                dataValidationType: rng.dataValidation?.type || 'None',
+                dataValidationType: checkValidation ? (rng.dataValidation?.type || 'None') : 'Unsupported',
               };
             }),
           };

@@ -111,10 +111,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, settings, on
                   value={form.provider}
                   onChange={(e) => setForm({ ...form, provider: e.target.value as ProviderMode })}
                 >
-                  <option value="gemini_agent">GeminiAgent — Vertex AI Stateful Interactions API</option>
-                  <option value="local_sandbox">Local Sandbox Engine (Instant — Offline Deterministic)</option>
-                  <option value="vertex_ai">Google Cloud Vertex AI (Enterprise ADC · Zero Data Retention)</option>
-                  <option value="gemini_api">Google Gemini API (Direct API Key)</option>
+                  <option value="vertex_ai">Google Cloud Vertex AI (Recommended — ADC · Live Office.js Tool Loop · ZDR)</option>
+                  <option value="gemini_api">Google Gemini API (Direct API Key · Live Office.js Tool Loop)</option>
+                  <option value="gemini_agent">GeminiAgent — Vertex AI Stateful Interactions API (Single-Turn JSON)</option>
+                  <option value="local_sandbox">Local Sandbox Engine (Demo Mode Only — Offline Deterministic)</option>
                 </select>
               </div>
 

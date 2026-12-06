@@ -198,8 +198,16 @@ Anthropic's **Claude for Microsoft 365** (including Claude in Excel, PowerPoint,
 | **Cloud Backend, ZDR & Data Residency** | Anthropic API / AWS Bedrock / Vertex AI / Azure Foundry | **Google Cloud Native** (Vertex AI stateful Interactions API, ADC, ZDR, GCP VPC/IAM) + Gemini API + offline **Local Sandbox** | Organizations standardized on Google Cloud keep all inference, IAM, VPC Service Controls, and billing inside their own GCP project. |
 | **Deployment & Customization** | Managed SaaS add-in (closed source) | **Open, self-hostable FastAPI + React codebase** with both Unified M365 JSON Manifest and XML manifests | Enterprises can audit every line of code, add custom internal MCP connectors (BigQuery, SharePoint, internal ERPs), and host inside their own cloud perimeter. |
 
-### Summary: When to Choose GeminiAgent for Microsoft 365
+### Summary: Current Capabilities vs. Roadmap to Full Parity
 
-- **Google Cloud & Vertex AI Standardization:** Your enterprise already governs AI workloads under Google Cloud IAM, VPC Service Controls, and Vertex AI Zero Data Retention contracts.
-- **Institutional Financial Modeling Rigor:** Your analysts work on complex, password-protected, color-coded, multi-workbook, or macro-enabled (`.xlsm`) Excel models where deterministic `openpyxl` guardrails and `cells_read` provenance are non-negotiable.
-- **Full Transparency & Extensibility:** You need an inspectable, self-hostable Office Add-in that plugs into internal data warehouses (BigQuery, internal MCP servers) and enforces custom `SKILL.md` playbooks under Git version control.
+**Implemented today:**
+- Unified cross-app WebSocket + SQLite state hub and Vertex AI `v1beta1` stateful Interactions API (`previous_interaction_id`).
+- Bounded live document context reading across Excel (selection + used-range grids/formulas), Word (body text + comments), PowerPoint (slide shape text), and Outlook (active email body/metadata), plus `pypdf` PDF extraction and prompt-ranked document chunk retrieval.
+- Batched, protection-aware Office.js Excel edits with persistent undo backups; Word Tracked Changes with automatic mode restoration and ID/content comment matching; PowerPoint Slide Master layout/placeholder updates; and strict Draft-Only Outlook compose with payload timestamp parsing.
+- Opt-in demo mode (`GEMINI_AGENT_DEMO_MODE`), explicit cloud error reporting (zero silent fallback), honest `cells_read` & QA badges, bearer-token / trusted-header / local-single-user auth (`security.py`), admin-only config/skills, and ACL-enforced exports, audit logs, and WebSockets.
+
+**Remaining roadmap items for full enterprise parity with Claude for Microsoft 365:**
+- **Multi-step Gemini function-calling loop** exposing live Office.js read tools (`read_range`, `list_sheets`, `get_formulas`, `read_slide`, `read_doc_section`) for arbitrary on-demand queries on very large workbooks.
+- **Microsoft Entra ID SSO** (`WebApplicationInfo` in Office manifests + `Office.auth.getAccessToken()` JWT verification) replacing static bearer tokens.
+- **Live external connector clients** (Microsoft Graph OBO for Mail/Calendar/SharePoint and BigQuery MCP/client) replacing `needs_config` placeholder connectors.
+- **Native PowerPoint chart/table creation** and Excel pivot/conditional-formatting authoring via Office.js.

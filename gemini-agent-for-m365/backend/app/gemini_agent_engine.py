@@ -94,6 +94,57 @@ def _extract_json_block(text: str) -> dict[str, Any] | None:
     return None
 
 
+MAX_AUTO_APPLY_CELLS = 10
+
+
+def _select_relevant_doc_chunks(prompt: str, docs: list[dict[str, Any]], max_chars: int = 4800) -> str:
+    """Select the most prompt-relevant chunks across all uploaded documents instead of truncating blindly."""
+    if not docs:
+        return "None"
+    query_terms = {w.lower() for w in re.findall(r"[a-zA-Z0-9_]{3,}", prompt)}
+    scored: list[tuple[int, str, str, str]] = []
+    for d in docs:
+        text = str(d.get("extracted_text") or "").strip()
+        if not text:
+            continue
+        # Split into ~600-char chunks on line boundaries
+        chunks = [text[i : i + 600] for i in range(0, min(len(text), 12000), 600)]
+        for idx, chunk in enumerate(chunks):
+            chunk_lower = chunk.lower()
+            overlap = sum(1 for t in query_terms if t in chunk_lower) if query_terms else (1 if idx == 0 else 0)
+            scored.append((overlap, d["filename"], d.get("uploaded_from", "unknown"), chunk))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    out: list[str] = []
+    used = 0
+    for _, fname, src, chunk in scored:
+        entry = f"- {fname} (uploaded in {src}): {chunk}"
+        if used + len(entry) > max_chars and out:
+            break
+        out.append(entry)
+        used += len(entry)
+    return "\n".join(out) or "None"
+
+
+def _serialize_active_context(active_context: OfficeContextSnapshot | None, max_chars: int = 12000) -> str:
+    if not active_context:
+        return ""
+    payload: dict[str, Any] = {
+        "host_app": active_context.host_app,
+        "file_name": active_context.file_name,
+        "active_view": active_context.active_view,
+        "selection": active_context.selection,
+        "summary": active_context.summary,
+    }
+    if active_context.data:
+        # Include bounded document contents (Excel grids, Word excerpt/comments, PPT slides, Outlook body)
+        raw_data = json.dumps(active_context.data, default=str)
+        if len(raw_data) <= max_chars:
+            payload["data"] = active_context.data
+        else:
+            payload["data_truncated_preview"] = raw_data[:max_chars]
+    return json.dumps(payload, indent=2, default=str)
+
+
 def _build_llm_prompt(
     prompt: str,
     host_app: HostApp,
@@ -109,26 +160,12 @@ def _build_llm_prompt(
         f"[{m['host_app'].upper()} · {m['role']}]: {m['content'][:400]}"
         for m in history[-6:]
     )
-    doc_block = "\n".join(
-        f"- {d['filename']} (uploaded in {d['uploaded_from']}): {d['extracted_text'][:900]}"
-        for d in docs[:4]
-    )
+    doc_block = _select_relevant_doc_chunks(prompt, docs)
     snap_block = "\n".join(
         f"- {k.upper()} ({v.get('file_name', '')} | view={v.get('active_view', '')} | sel={v.get('selection', '')}): {v.get('summary', '')[:500]}"
         for k, v in all_snapshots.items()
     )
-    active_data_str = ""
-    if active_context:
-        active_data_str = json.dumps(
-            {
-                "host_app": active_context.host_app,
-                "file_name": active_context.file_name,
-                "active_view": active_context.active_view,
-                "selection": active_context.selection,
-                "summary": active_context.summary,
-            },
-            indent=2,
-        )
+    active_data_str = _serialize_active_context(active_context)
 
     skill_block = f"\nACTIVE SKILL ({skill.slash_command} — {skill.title}):\n{skill.instructions}\n" if skill else ""
     conn_block = "\n".join(connector_notes)
@@ -1437,13 +1474,16 @@ async def run_gemini_agent_turn(
         payload = raw_a.get("payload", {}) or {}
         has_blocked = bool(payload.get("blockedEdits"))
         writes_formulas = bool(payload.get("allowFormulaWrite")) or act_type == "excel_write_formulas"
-        has_edits = bool(payload.get("edits"))
-        # Only low-risk unlocked Excel input updates (or read-only audit highlights) qualify for Automatic mode
+        edits_list = payload.get("edits") if isinstance(payload.get("edits"), list) else []
+        has_edits = bool(edits_list)
+        within_auto_cap = len(edits_list) <= MAX_AUTO_APPLY_CELLS
+        # Only low-risk unlocked Excel input updates (bounded by MAX_AUTO_APPLY_CELLS) or read-only audit highlights qualify for Automatic mode
         safe_for_auto = (
             execution_mode == "automatic"
             and act_type in ("excel_update_cells", "excel_audit_formulas")
             and not has_blocked
             and not writes_formulas
+            and within_auto_cap
             and (act_type == "excel_audit_formulas" or has_edits)
         )
         try:

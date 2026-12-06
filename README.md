@@ -2,9 +2,9 @@
 
 **Work across Excel, PowerPoint, Word, and Outlook without the window shuffle — powered by Google Cloud GeminiAgent.**
 
-GeminiAgent for Microsoft 365 is an enterprise-grade, unified Microsoft Office Add-in suite and cross-app orchestration server. It embeds a single stateful AI assistant directly into **Excel**, **PowerPoint**, **Word**, and **Outlook** with shared cross-app memory, deterministic spreadsheet intelligence, reviewable human-in-the-loop edits, portable `SKILL.md` workflows, and zero-data-retention (ZDR) governance.
+GeminiAgent for Microsoft 365 is a unified Microsoft Office Add-in suite and cross-app orchestration server built on Google Cloud GeminiAgent. It embeds a single stateful AI assistant into **Excel**, **PowerPoint**, **Word**, and **Outlook** with shared cross-app memory, reviewable human-in-the-loop edits, portable `SKILL.md` workflows, role-based access control, and opt-in demo mode.
 
-It is engineered as a full-capability, enterprise-hardened Google Cloud counterpart to **Claude for Microsoft 365**, and includes an interactive **4-App Browser Simulator** so anyone can test and evaluate the full cross-app experience immediately without an M365 tenant or cloud credentials.
+It includes an interactive **4-App Browser Simulator** (`GEMINI_AGENT_DEMO_MODE=1`) for zero-credential evaluation alongside a strict live Office mode (`GEMINI_AGENT_DEMO_MODE=0`) that never fabricates answers when a cloud provider is unconfigured or unreachable.
 
 ---
 
@@ -29,8 +29,8 @@ It is engineered as a full-capability, enterprise-hardened Google Cloud counterp
   - **Outlook:** **Draft-Only** compose safety (`draftOnly: true`) — GeminiAgent never auto-sends emails or meeting invites.
 - **Deterministic Excel Intelligence Engine:** Beyond pure LLM reasoning, the backend includes a deterministic `openpyxl`/OpenXML engine for deep formula auditing, circular-reference and VBA inspection, color-coded/shifted template parsing, 200-tab bulk operations, and multi-workbook reconciliation.
 - **Portable `SKILL.md` Registry:** Pre-loaded with reusable cross-app slash commands (`/cre-underwriting-audit`, `/cre-ic-memo-redline`, `/cre-steerco-deck`, `/executive-inbox-triage`, `/m365-cross-app-briefing`), plus UI and API support for custom team skills.
-- **Flexible Cloud & Local Backends:** Works out of the box with zero credentials via the **Local Sandbox Engine**, or connects seamlessly to **Google Cloud GeminiAgent** (Vertex AI `v1beta1` stateful Interactions API), **Vertex AI (ADC)**, or **Gemini API**.
-- **Enterprise Governance & Privacy:** Private-by-default sessions with explicit owner-controlled Team ACL sharing, recurring workbook model memory, Zero Data Retention (ZDR) enforcement, masked secrets in API responses, and a complete audit log.
+- **Honest Demo vs. Live Mode:** Scripted demo responses and placeholder connector notes run **only** when `GEMINI_AGENT_DEMO_MODE=1` is set (`npm run dev`). In live Office mode (`npm run dev:https`), missing credentials or failed cloud calls return an explicit `"No answer generated"` error with zero fabricated edits, provenance, or QA badges.
+- **Authentication & Access Control (`security.py`):** Supports **Bearer Token** auth (`GEMINI_AGENT_API_TOKENS=token:user[:admin]`), **Trusted Header** proxy auth (`GEMINI_AGENT_TRUST_USER_HEADER=1`), or **Local Single-User** mode. Enforces admin-only settings/connectors/skills, full 128-bit session IDs, named-collaborator Team ACLs (rejecting `*` wildcards), and ACL checks on export, audit log, and WebSockets.
 
 ---
 

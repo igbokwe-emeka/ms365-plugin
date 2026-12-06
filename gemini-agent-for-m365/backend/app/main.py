@@ -163,10 +163,25 @@ def _extract_uploaded_text(filename: str, raw: bytes) -> str:
                 return "\n".join(texts)[:15000]
         except Exception:
             pass
-    # Printable fallback for PDFs or binary docs without heavy OCR dependency
-    decoded = raw.decode("latin-1", errors="ignore")
-    readable = " ".join(tok for tok in decoded.split() if len(tok) > 2 and tok.isascii())
-    return (readable[:4000] or f"Uploaded binary document: {filename} ({len(raw)} bytes)").strip()
+    if lower.endswith(".pdf"):
+        try:
+            from pypdf import PdfReader
+
+            reader = PdfReader(io.BytesIO(raw))
+            pages = [page.extract_text() or "" for page in reader.pages[:40]]
+            pdf_text = "\n\n".join(p.strip() for p in pages if p.strip())
+            if pdf_text:
+                return pdf_text[:15000]
+        except Exception:
+            pass
+        # Clean fallback for minimal/malformed PDFs with uncompressed literal Tj text operators
+        import re
+
+        literal_runs = re.findall(r"\(([^()\\]{2,})\)\s*Tj", raw.decode("latin-1", errors="ignore"))
+        if literal_runs:
+            return "\n".join(literal_runs)[:15000]
+        return f"Uploaded PDF document: {filename} ({len(raw):,} bytes) — no extractable text layer."
+    return f"Uploaded binary document: {filename} ({len(raw):,} bytes)"
 
 
 @app.get("/api/health")

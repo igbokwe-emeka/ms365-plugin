@@ -14,6 +14,91 @@ interface CellBackup {
 const ACTION_BACKUPS = new Map<string, CellBackup[]>();
 const HIGHLIGHTED_CELLS: Array<{ sheet: string; addr: string; originalFill: string | null }> = [];
 const BULK_CHUNK_SIZE = 150;
+const SETTINGS_BACKUP_KEY = 'geminiAgentActionBackupsV1';
+const MAX_PERSISTED_BACKUPS = 20;
+const MAX_SELECTION_ROWS = 40;
+const MAX_SELECTION_COLS = 16;
+const MAX_PREVIEW_ROWS = 40;
+const MAX_PREVIEW_COLS = 14;
+
+const STRICT_NUMBER_RE = /^[+-]?\s*[$£€]?\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*%?$/;
+
+function parseExcelInputValue(rawValue: unknown, newValue: unknown): string | number | boolean {
+  if (typeof rawValue === 'number' && Number.isFinite(rawValue)) {
+    return rawValue;
+  }
+  if (typeof rawValue === 'boolean') {
+    return rawValue;
+  }
+  const str = String(newValue ?? '');
+  const trimmed = str.trim();
+  if (!trimmed) return '';
+  if (STRICT_NUMBER_RE.test(trimmed)) {
+    const isPct = trimmed.endsWith('%');
+    const numeric = Number(trimmed.replace(/[$£€%,\s]/g, ''));
+    if (Number.isFinite(numeric)) {
+      return isPct ? numeric / 100 : numeric;
+    }
+  }
+  return str;
+}
+
+function persistBackupToDocumentSettings(actionId: string, backups: CellBackup[]): void {
+  ACTION_BACKUPS.set(actionId, backups);
+  try {
+    const settings = Office?.context?.document?.settings;
+    if (!settings?.get || !settings?.set) return;
+    const raw = settings.get(SETTINGS_BACKUP_KEY);
+    const store: Record<string, CellBackup[]> = raw && typeof raw === 'object' ? { ...raw } : {};
+    store[actionId] = backups;
+    const keys = Object.keys(store);
+    if (keys.length > MAX_PERSISTED_BACKUPS) {
+      for (const oldKey of keys.slice(0, keys.length - MAX_PERSISTED_BACKUPS)) {
+        delete store[oldKey];
+      }
+    }
+    settings.set(SETTINGS_BACKUP_KEY, store);
+    settings.saveAsync?.(() => {});
+  } catch {
+    // In-memory backup remains available
+  }
+}
+
+function loadBackupFromDocumentSettings(actionId: string): CellBackup[] | undefined {
+  const mem = ACTION_BACKUPS.get(actionId);
+  if (mem) return mem;
+  try {
+    const settings = Office?.context?.document?.settings;
+    const raw = settings?.get?.(SETTINGS_BACKUP_KEY);
+    if (raw && typeof raw === 'object' && Array.isArray(raw[actionId])) {
+      return raw[actionId] as CellBackup[];
+    }
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
+function deleteBackupFromDocumentSettings(actionId: string): void {
+  ACTION_BACKUPS.delete(actionId);
+  try {
+    const settings = Office?.context?.document?.settings;
+    const raw = settings?.get?.(SETTINGS_BACKUP_KEY);
+    if (raw && typeof raw === 'object' && actionId in raw) {
+      const store = { ...raw };
+      delete store[actionId];
+      settings.set(SETTINGS_BACKUP_KEY, store);
+      settings.saveAsync?.(() => {});
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function sliceGrid(grid: any[][] | undefined, maxR: number, maxC: number): any[][] {
+  if (!Array.isArray(grid)) return [];
+  return grid.slice(0, maxR).map((row) => (Array.isArray(row) ? row.slice(0, maxC) : []));
+}
 
 function resolveWorkbookIdentity(): { workbookId: string; fileName: string } {
   try {
@@ -40,10 +125,24 @@ export async function readExcelContext(): Promise<OfficeContextSnapshot> {
     sheets.load('items/name,items/visibility');
     activeSheet.load('name');
     activeSheet.protection.load('protected');
-    selectedRange.load('address,values,formulas,numberFormat,format/fill/color,format/protection/locked');
+    selectedRange.load('address,rowCount,columnCount,values,formulas,numberFormat,format/fill/color,format/protection/locked');
     const usedRange = activeSheet.getUsedRangeOrNullObject();
     usedRange.load('address,rowCount,columnCount');
     await context.sync();
+
+    let usedPreviewValues: any[][] = [];
+    let usedPreviewFormulas: any[][] = [];
+    let usedPreviewAddress: string | null = null;
+    if (!usedRange.isNullObject && usedRange.rowCount > 0 && usedRange.columnCount > 0) {
+      const previewR = Math.min(usedRange.rowCount, MAX_PREVIEW_ROWS);
+      const previewC = Math.min(usedRange.columnCount, MAX_PREVIEW_COLS);
+      const previewRng = usedRange.getResizedRange(previewR - usedRange.rowCount, previewC - usedRange.columnCount);
+      previewRng.load('address,values,formulas');
+      await context.sync();
+      usedPreviewAddress = previewRng.address;
+      usedPreviewValues = sliceGrid(previewRng.values, MAX_PREVIEW_ROWS, MAX_PREVIEW_COLS);
+      usedPreviewFormulas = sliceGrid(previewRng.formulas, MAX_PREVIEW_ROWS, MAX_PREVIEW_COLS);
+    }
 
     const sheetNames = sheets.items.map((s: any) => s.name);
     const veryHiddenSheets = sheets.items
@@ -63,7 +162,8 @@ export async function readExcelContext(): Promise<OfficeContextSnapshot> {
       selection: selAddr,
       summary:
         `Workbook: ${fileName} (${sheetNames.length} tabs) | Active: ${activeSheet.name} ` +
-        `(protected=${Boolean(activeSheet.protection?.protected)}) | Selected ${selAddr} = ${selVal} (${selFormula})`,
+        `(protected=${Boolean(activeSheet.protection?.protected)}) | Selected ${selAddr} ` +
+        `(${selectedRange.rowCount}x${selectedRange.columnCount}) = ${selVal} (${selFormula})`,
       data: {
         workbookId,
         sheetNames,
@@ -76,19 +176,37 @@ export async function readExcelContext(): Promise<OfficeContextSnapshot> {
         selectedFormula: selFormula,
         selectedFillColor: selFill,
         selectedCellLocked: selLocked,
+        selectionGrid: {
+          address: selAddr,
+          rowCount: selectedRange.rowCount,
+          columnCount: selectedRange.columnCount,
+          values: sliceGrid(selectedRange.values, MAX_SELECTION_ROWS, MAX_SELECTION_COLS),
+          formulas: sliceGrid(selectedRange.formulas, MAX_SELECTION_ROWS, MAX_SELECTION_COLS),
+          numberFormat: sliceGrid(selectedRange.numberFormat, MAX_SELECTION_ROWS, MAX_SELECTION_COLS),
+        },
         usedRange: usedRange.isNullObject
           ? null
-          : { address: usedRange.address, rowCount: usedRange.rowCount, columnCount: usedRange.columnCount },
+          : {
+              address: usedRange.address,
+              rowCount: usedRange.rowCount,
+              columnCount: usedRange.columnCount,
+              previewAddress: usedPreviewAddress,
+              previewValues: usedPreviewValues,
+              previewFormulas: usedPreviewFormulas,
+            },
       },
     };
   });
 }
 
 /**
- * CBRE Req #4: Extract cell fill colors (RGB hex) even when cells contain zero text/formulas
- * (e.g., 200-unit colour-coded construction programmes).
+ * Extract cell fill colors (RGB hex) even when cells contain zero text/formulas
+ * (e.g., colour-coded construction programmes).
  */
-export async function readColorCodedGrid(sheetName: string, rangeAddress: string): Promise<Array<{ addr: string; fillColor: string | null; value: any }>> {
+export async function readColorCodedGrid(
+  sheetName: string,
+  rangeAddress: string
+): Promise<Array<{ addr: string; fillColor: string | null; value: any }>> {
   return Excel.run(async (context: any) => {
     const ws = context.workbook.worksheets.getItemOrNullObject(sheetName);
     await context.sync();
@@ -136,6 +254,7 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
         sheet: string;
         addr: string;
         newValue: string;
+        rawValue?: unknown;
         formula: string | null;
         allowFormulaWrite?: boolean;
       }>;
@@ -147,7 +266,7 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
       const allowFormulaAuthoring =
         action.action_type === 'excel_write_formulas' || Boolean(action.payload?.allowFormulaWrite);
 
-      // Optional Named Range creation for VBA-to-Formula modernisation (Req #6)
+      // Optional Named Range creation for VBA-to-Formula modernisation
       if (allowFormulaAuthoring && Array.isArray(action.payload?.namedRanges)) {
         wb.protection.load('protected');
         await context.sync();
@@ -167,7 +286,7 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
         }
       }
 
-      // Defer recalculation during bulk writes (> 20 cells) and always restore original mode in finally (Req #2)
+      // Defer recalculation during bulk writes (> 20 cells) and always restore original mode in finally
       let prevCalcMode: any = null;
       const useBulkDefer = edits.length > 20;
       if (useBulkDefer) {
@@ -182,69 +301,82 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
       let written = 0;
       let blockedLocked = 0;
 
+      // Group edits by sheet to batch Office.js load/sync round trips
+      const editsBySheet = new Map<string, typeof edits>();
+      for (const edit of edits) {
+        const list = editsBySheet.get(edit.sheet) || [];
+        list.push(edit);
+        editsBySheet.set(edit.sheet, list);
+      }
+
       try {
-        for (let start = 0; start < edits.length; start += BULK_CHUNK_SIZE) {
-          const chunk = edits.slice(start, start + BULK_CHUNK_SIZE);
-          for (const edit of chunk) {
-            const ws = wb.worksheets.getItemOrNullObject(edit.sheet);
-            ws.load('name,visibility');
-            await context.sync();
-            if (ws.isNullObject || String(ws.visibility || '').toLowerCase() === 'veryhidden') {
-              blockedLocked += 1;
-              continue;
-            }
+        // Phase 1: Batch-resolve all referenced worksheets in one sync
+        const sheetHandles = new Map<string, any>();
+        for (const sheetName of editsBySheet.keys()) {
+          const ws = wb.worksheets.getItemOrNullObject(sheetName);
+          ws.load('name,visibility');
+          ws.protection.load('protected');
+          sheetHandles.set(sheetName, ws);
+        }
+        await context.sync();
 
-            // CBRE Req #13 Guardrail: Inspect worksheet protection & cell lock BEFORE every write. NEVER unprotect!
-            ws.protection.load('protected');
-            const rng = ws.getRange(edit.addr);
-            rng.load('values,formulas,format/fill/color,format/protection/locked');
-            await context.sync();
-
-            const sheetProtected = Boolean(ws.protection?.protected);
-            const cellLocked = Boolean(rng.format?.protection?.locked ?? true);
-            if (sheetProtected && cellLocked) {
-              blockedLocked += 1;
-              continue;
-            }
-
-            const existingFormula = rng.formulas?.[0]?.[0];
-            const isExistingFormula = typeof existingFormula === 'string' && existingFormula.startsWith('=');
-            const canWriteFormula = allowFormulaAuthoring || Boolean(edit.allowFormulaWrite);
-
-            backups.push({
-              sheet: edit.sheet,
-              addr: edit.addr,
-              formula: existingFormula,
-              value: rng.values?.[0]?.[0],
-              fillColor: rng.format?.fill?.color || null,
-            });
-            HIGHLIGHTED_CELLS.push({
-              sheet: edit.sheet,
-              addr: edit.addr,
-              originalFill: rng.format?.fill?.color || null,
-            });
-
-            if (canWriteFormula && edit.formula && edit.formula.startsWith('=')) {
-              rng.formulas = [[edit.formula]];
-              rng.format.fill.color = '#DBEAFE';
-              written += 1;
-            } else if (!edit.formula && !isExistingFormula) {
-              const parsedNum = Number(String(edit.newValue).replace(/[$,£€%x,\s]/g, ''));
-              if (!Number.isNaN(parsedNum) && String(edit.newValue).includes('%')) {
-                rng.values = [[parsedNum / 100]];
-              } else if (!Number.isNaN(parsedNum) && edit.newValue !== '') {
-                rng.values = [[parsedNum]];
-              } else {
-                rng.values = [[edit.newValue]];
-              }
-              rng.format.fill.color = '#FEF3C7';
-              written += 1;
-            } else if (isExistingFormula) {
-              // Preserve formula intact; softly highlight downstream formula impact
-              rng.format.fill.color = '#DCFCE7';
-            }
+        // Phase 2: Per sheet, batch-load ranges in chunks, check protection/locks, then write in one sync
+        for (const [sheetName, sheetEdits] of editsBySheet.entries()) {
+          const ws = sheetHandles.get(sheetName);
+          if (!ws || ws.isNullObject || String(ws.visibility || '').toLowerCase() === 'veryhidden') {
+            blockedLocked += sheetEdits.length;
+            continue;
           }
-          await context.sync();
+          const sheetProtected = Boolean(ws.protection?.protected);
+
+          for (let start = 0; start < sheetEdits.length; start += BULK_CHUNK_SIZE) {
+            const chunk = sheetEdits.slice(start, start + BULK_CHUNK_SIZE);
+            const loaded = chunk.map((edit) => {
+              const rng = ws.getRange(edit.addr);
+              rng.load('values,formulas,format/fill/color,format/protection/locked');
+              return { edit, rng };
+            });
+            await context.sync();
+
+            for (const { edit, rng } of loaded) {
+              const cellLocked = Boolean(rng.format?.protection?.locked ?? true);
+              if (sheetProtected && cellLocked) {
+                blockedLocked += 1;
+                continue;
+              }
+
+              const existingFormula = rng.formulas?.[0]?.[0];
+              const isExistingFormula = typeof existingFormula === 'string' && existingFormula.startsWith('=');
+              const canWriteFormula = allowFormulaAuthoring || Boolean(edit.allowFormulaWrite);
+
+              backups.push({
+                sheet: edit.sheet,
+                addr: edit.addr,
+                formula: existingFormula,
+                value: rng.values?.[0]?.[0],
+                fillColor: rng.format?.fill?.color || null,
+              });
+              HIGHLIGHTED_CELLS.push({
+                sheet: edit.sheet,
+                addr: edit.addr,
+                originalFill: rng.format?.fill?.color || null,
+              });
+
+              if (canWriteFormula && edit.formula && edit.formula.startsWith('=')) {
+                rng.formulas = [[edit.formula]];
+                rng.format.fill.color = '#DBEAFE';
+                written += 1;
+              } else if (!edit.formula && !isExistingFormula) {
+                rng.values = [[parseExcelInputValue(edit.rawValue, edit.newValue)]];
+                rng.format.fill.color = '#FEF3C7';
+                written += 1;
+              } else if (isExistingFormula) {
+                // Preserve formula intact; softly highlight downstream formula impact
+                rng.format.fill.color = '#DCFCE7';
+              }
+            }
+            await context.sync();
+          }
         }
       } finally {
         if (useBulkDefer && prevCalcMode !== null) {
@@ -254,7 +386,7 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
         }
       }
 
-      ACTION_BACKUPS.set(action.id, backups);
+      persistBackupToDocumentSettings(action.id, backups);
       const blockMsg =
         blockedLocked > 0
           ? ` Hard-blocked ${blockedLocked} locked cell(s) to respect sheet protection.`
@@ -267,47 +399,64 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
       const highlights: string[] = action.payload?.highlights || [];
       const ws = wb.worksheets.getItemOrNullObject(sheetName);
       await context.sync();
-      if (!ws.isNullObject) {
-        for (const addr of highlights) {
+      if (!ws.isNullObject && highlights.length > 0) {
+        const loaded = highlights.map((addr) => {
           const rng = ws.getRange(addr);
           rng.load('format/fill/color');
-          await context.sync();
+          return { addr, rng };
+        });
+        await context.sync();
+        for (const { addr, rng } of loaded) {
           HIGHLIGHTED_CELLS.push({ sheet: sheetName, addr, originalFill: rng.format?.fill?.color || null });
           rng.format.fill.color = '#D1FAE5';
         }
         await context.sync();
       }
-      return `Highlighted ${highlights.length} audited cells on '${sheetName}' (0 formula errors).`;
+      return `Highlighted ${highlights.length} audited cells on '${sheetName}'.`;
     }
     return 'Excel action completed.';
   });
 }
 
 export async function revertExcelAction(action: ProposedAction): Promise<string> {
-  const backups = ACTION_BACKUPS.get(action.id);
+  const backups = loadBackupFromDocumentSettings(action.id);
   if (!backups || backups.length === 0) {
     return 'Reverted action status (no live cell snapshot cached).';
   }
   return Excel.run(async (context: any) => {
     const wb = context.workbook;
+    const bySheet = new Map<string, CellBackup[]>();
     for (const b of backups) {
-      const ws = wb.worksheets.getItemOrNullObject(b.sheet);
-      await context.sync();
-      if (ws.isNullObject) continue;
-      const rng = ws.getRange(b.addr);
-      if (typeof b.formula === 'string' && b.formula.startsWith('=')) {
-        rng.formulas = [[b.formula]];
-      } else {
-        rng.values = [[b.value]];
-      }
-      if (b.fillColor) {
-        rng.format.fill.color = b.fillColor;
-      } else {
-        rng.format.fill.clear();
+      const list = bySheet.get(b.sheet) || [];
+      list.push(b);
+      bySheet.set(b.sheet, list);
+    }
+
+    const sheets = new Map<string, any>();
+    for (const sname of bySheet.keys()) {
+      sheets.set(sname, wb.worksheets.getItemOrNullObject(sname));
+    }
+    await context.sync();
+
+    for (const [sname, list] of bySheet.entries()) {
+      const ws = sheets.get(sname);
+      if (!ws || ws.isNullObject) continue;
+      for (const b of list) {
+        const rng = ws.getRange(b.addr);
+        if (typeof b.formula === 'string' && b.formula.startsWith('=')) {
+          rng.formulas = [[b.formula]];
+        } else {
+          rng.values = [[b.value]];
+        }
+        if (b.fillColor) {
+          rng.format.fill.color = b.fillColor;
+        } else {
+          rng.format.fill.clear();
+        }
       }
     }
     await context.sync();
-    ACTION_BACKUPS.delete(action.id);
+    deleteBackupFromDocumentSettings(action.id);
     return `Restored ${backups.length} cell(s) and original formatting in Excel.`;
   });
 }
@@ -317,11 +466,17 @@ export async function clearGeminiAgentHighlights(): Promise<string> {
   if (count === 0) return 'No GeminiAgent highlights to clear.';
   return Excel.run(async (context: any) => {
     const wb = context.workbook;
-    while (HIGHLIGHTED_CELLS.length > 0) {
-      const item = HIGHLIGHTED_CELLS.pop()!;
-      const ws = wb.worksheets.getItemOrNullObject(item.sheet);
-      await context.sync();
-      if (ws.isNullObject) continue;
+    const items = HIGHLIGHTED_CELLS.splice(0, HIGHLIGHTED_CELLS.length);
+    const sheetNames = Array.from(new Set(items.map((i) => i.sheet)));
+    const sheets = new Map<string, any>();
+    for (const sname of sheetNames) {
+      sheets.set(sname, wb.worksheets.getItemOrNullObject(sname));
+    }
+    await context.sync();
+
+    for (const item of items) {
+      const ws = sheets.get(item.sheet);
+      if (!ws || ws.isNullObject) continue;
       const rng = ws.getRange(item.addr);
       if (item.originalFill) {
         rng.format.fill.color = item.originalFill;
@@ -335,7 +490,6 @@ export async function clearGeminiAgentHighlights(): Promise<string> {
 }
 
 export async function jumpToExcelCitation(ref: string): Promise<void> {
-  // Supports optional [Workbook.xlsx] prefix + quoted or unquoted sheet name + single cell or range
   const cleaned = ref.replace(/^\[[^\]]+\]/, '').trim();
   const m = cleaned.match(/^(?:'([^']+)'|([^!]+))!([A-Z]+\d+(?::[A-Z]+\d+)?)$/i);
   if (!m) return;

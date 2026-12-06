@@ -205,3 +205,37 @@ def test_skill_frontmatter_injection_and_builtin_overwrite_blocked() -> None:
         assert created["slash_command"] == "/inject-test"
     finally:
         client.delete("/api/skills/inject-test")
+
+
+def test_active_context_data_and_doc_chunk_ranking_reach_prompt() -> None:
+    from app.gemini_agent_engine import _select_relevant_doc_chunks, _serialize_active_context
+    from app.models import OfficeContextSnapshot
+
+    snap = OfficeContextSnapshot(
+        host_app="excel",
+        file_name="Model.xlsx",
+        active_view="Sheet1",
+        selection="A1:B2",
+        summary="Grid",
+        data={"selectionGrid": {"values": [["Header", "Val"], ["NOI", 12345]]}},
+    )
+    serialized = _serialize_active_context(snap)
+    assert "12345" in serialized and "selectionGrid" in serialized
+
+    docs = [
+        {"filename": "long.txt", "uploaded_from": "excel", "extracted_text": ("filler " * 200) + "UNIQUE_COVENANT_DSCR_145X"},
+    ]
+    selected = _select_relevant_doc_chunks("Check the unique_covenant_dscr_145x threshold", docs, max_chars=750)
+    assert "UNIQUE_COVENANT_DSCR_145X" in selected
+
+
+def test_pdf_extraction_uses_pypdf_not_raw_latin1() -> None:
+    from pathlib import Path
+    from app.main import _extract_uploaded_text
+
+    pdf_path = Path(__file__).parent / "fixtures" / "heads_of_terms.pdf"
+    if not pdf_path.exists():
+        pytest.skip("Fixture PDF not present")
+    text = _extract_uploaded_text(pdf_path.name, pdf_path.read_bytes())
+    assert "endobj" not in text and "xref" not in text
+    assert len(text) > 20

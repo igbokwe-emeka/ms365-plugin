@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import io
+import json
 import uuid
 import zipfile
 import xml.etree.ElementTree as ET
@@ -87,10 +89,11 @@ app.add_middleware(
 
 
 class SessionHub:
-    """Broadcasts live cross-app context, messages, and applied edits to all open M365 task panes."""
+    """Broadcasts live cross-app context, messages, and applied edits, and dispatches live Office.js tool RPCs."""
 
     def __init__(self) -> None:
         self.rooms: dict[str, set[WebSocket]] = {}
+        self.pending_tool_calls: dict[str, asyncio.Future[dict[str, Any]]] = {}
 
     async def connect(self, session_id: str, ws: WebSocket) -> None:
         await ws.accept()
@@ -109,6 +112,34 @@ class SessionHub:
                 dead.append(ws)
         for ws in dead:
             self.disconnect(session_id, ws)
+
+    def resolve_tool_response(self, request_id: str, payload: dict[str, Any]) -> None:
+        fut = self.pending_tool_calls.pop(request_id, None)
+        if fut and not fut.done():
+            fut.set_result(payload)
+
+    async def call_client_tool(
+        self,
+        session_id: str,
+        tool_name: str,
+        args: dict[str, Any],
+        timeout: float = 15.0,
+    ) -> dict[str, Any] | None:
+        sockets = list(self.rooms.get(session_id, set()))
+        if not sockets:
+            return None
+        req_id = f"tool-{uuid.uuid4().hex[:12]}"
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self.pending_tool_calls[req_id] = fut
+        try:
+            await sockets[0].send_json(
+                {"type": "tool_request", "request_id": req_id, "tool": tool_name, "args": args}
+            )
+            return await asyncio.wait_for(fut, timeout=timeout)
+        except Exception:
+            self.pending_tool_calls.pop(req_id, None)
+            return None
 
 
 hub = SessionHub()
@@ -369,6 +400,7 @@ async def api_chat(
         context=req.context,
         active_connectors=req.active_connectors,
         execution_mode=req.execution_mode,
+        live_tool_caller=hub.call_client_tool,
     )
     save_message(assistant_msg.model_dump())
     add_audit_event(
@@ -641,7 +673,13 @@ async def ws_session(websocket: WebSocket, session_id: str) -> None:
     await hub.connect(session_id, websocket)
     try:
         while True:
-            _ = await websocket.receive_text()
+            raw_msg = await websocket.receive_text()
+            try:
+                parsed = json.loads(raw_msg)
+                if isinstance(parsed, dict) and parsed.get("type") == "tool_response" and parsed.get("request_id"):
+                    hub.resolve_tool_response(str(parsed["request_id"]), parsed.get("result") or {"ok": False, "error": parsed.get("error", "Unknown error")})
+            except Exception:
+                pass
     except WebSocketDisconnect:
         hub.disconnect(session_id, websocket)
 

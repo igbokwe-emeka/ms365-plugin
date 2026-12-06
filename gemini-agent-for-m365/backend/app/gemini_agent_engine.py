@@ -35,6 +35,7 @@ from .models import (
     SkillDefinition,
     GeminiAgentMessage,
 )
+from .office_tools import MAX_TOOL_STEPS, OFFICE_TOOL_SPECS, LiveToolCaller, ToolExecutionRecorder
 from .skills_registry import get_skill
 
 logger = logging.getLogger(__name__)
@@ -372,9 +373,94 @@ async def _call_gemini_agent(
         return None, f"GeminiAgent error ({type(exc).__name__}) — fell back to GeminiAgent Sandbox Engine"
 
 
+async def run_genai_tool_loop(
+    client: Any,
+    model_name: str,
+    full_prompt: str,
+    recorder: ToolExecutionRecorder,
+    max_steps: int = MAX_TOOL_STEPS,
+) -> dict[str, Any] | None:
+    """
+    Execute a bounded multi-step Gemini function-calling loop (plan -> read -> propose -> verify)
+    using live Office.js read/preflight tools dispatched via `recorder`.
+    """
+    from google.genai import types
+
+    tools = [
+        types.Tool(
+            function_declarations=[
+                types.FunctionDeclaration(
+                    name=spec["name"],
+                    description=spec["description"],
+                    parameters=spec["parameters"],
+                )
+                for spec in OFFICE_TOOL_SPECS
+            ]
+        )
+    ]
+
+    contents: list[Any] = [full_prompt]
+    for _step in range(max_steps):
+        resp = client.models.generate_content(
+            model=model_name,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_INSTRUCTIONS,
+                tools=tools,
+                temperature=0.2,
+            ),
+        )
+        fn_calls = getattr(resp, "function_calls", None) or []
+        if not fn_calls:
+            parsed = _extract_json_block(getattr(resp, "text", None) or "")
+            if parsed:
+                return parsed
+            # Final structured JSON request if model replied in prose after tool calls
+            if len(contents) > 1:
+                final_resp = client.models.generate_content(
+                    model=model_name,
+                    contents=contents + ["Now return your final response strictly as the required JSON object."],
+                    config=types.GenerateContentConfig(
+                        system_instruction=SYSTEM_INSTRUCTIONS,
+                        response_mime_type="application/json",
+                        temperature=0.2,
+                    ),
+                )
+                return _extract_json_block(getattr(final_resp, "text", None) or "")
+            return None
+
+        # Append model's tool call content if available
+        cands = getattr(resp, "candidates", None) or []
+        if cands and getattr(cands[0], "content", None) is not None:
+            contents.append(cands[0].content)
+
+        tool_response_parts: list[Any] = []
+        for fc in fn_calls:
+            fn_name = str(getattr(fc, "name", "") or "")
+            fn_args = dict(getattr(fc, "args", None) or {})
+            result = await recorder.execute(fn_name, fn_args)
+            tool_response_parts.append(
+                types.Part.from_function_response(name=fn_name, response={"result": result})
+            )
+        contents.append(types.Content(role="user", parts=tool_response_parts))
+
+    # Step budget reached — request final JSON answer from gathered tool results
+    final_resp = client.models.generate_content(
+        model=model_name,
+        contents=contents + ["Tool step budget reached. Return your final answer strictly as the required JSON object."],
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_INSTRUCTIONS,
+            response_mime_type="application/json",
+            temperature=0.2,
+        ),
+    )
+    return _extract_json_block(getattr(final_resp, "text", None) or "")
+
+
 async def _call_gemini_or_vertex(
     settings: dict[str, Any],
     full_prompt: str,
+    recorder: ToolExecutionRecorder | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     from google import genai
     from google.genai import types
@@ -404,6 +490,10 @@ async def _call_gemini_or_vertex(
         return None, ""
 
     try:
+        if recorder is not None:
+            parsed = await run_genai_tool_loop(client, model_name, full_prompt, recorder)
+            if parsed:
+                return parsed, f"{provider}:{model_name}"
         resp = client.models.generate_content(
             model=model_name,
             contents=full_prompt,
@@ -1372,6 +1462,7 @@ async def run_gemini_agent_turn(
     context: OfficeContextSnapshot | None = None,
     active_connectors: list[str] | None = None,
     execution_mode: ExecutionMode = "step_by_step",
+    live_tool_caller: LiveToolCaller | None = None,
 ) -> tuple[GeminiAgentMessage, dict[str, Any]]:
     settings = get_settings()
     provider = settings.get("provider", "gemini_agent")
@@ -1407,6 +1498,13 @@ async def run_gemini_agent_turn(
     provider_label = "gemini_agent_sandbox_engine"
     fallback_note = ""
 
+    tool_recorder = ToolExecutionRecorder(
+        session_id=session_id,
+        live_caller=live_tool_caller,
+        active_context=context,
+        all_snapshots=all_snapshots,
+    )
+
     if provider == "gemini_agent":
         result_dict, info = await _call_gemini_agent(settings, session_id, full_prompt)
         if result_dict:
@@ -1414,7 +1512,13 @@ async def run_gemini_agent_turn(
         else:
             fallback_note = info
     elif provider in ("gemini_api", "vertex_ai"):
-        result_dict, info = await _call_gemini_or_vertex(settings, full_prompt)
+        import inspect
+
+        sig = inspect.signature(_call_gemini_or_vertex)
+        if "recorder" in sig.parameters:
+            result_dict, info = await _call_gemini_or_vertex(settings, full_prompt, recorder=tool_recorder)
+        else:
+            result_dict, info = await _call_gemini_or_vertex(settings, full_prompt)
         if result_dict:
             provider_label = info
         else:
@@ -1512,19 +1616,18 @@ async def run_gemini_agent_turn(
         except Exception:
             pass
 
-    # Normalize & guarantee Cells Read provenance ledger (CBRE Req #12)
-    norm_cells_read: list[CellReadProvenance] = []
+    # Normalize & guarantee Cells Read provenance ledger
+    norm_cells_read: list[CellReadProvenance] = list(tool_recorder.cells_read)
     for raw_cr in result_dict.get("cells_read", []):
         if isinstance(raw_cr, dict):
             try:
-                norm_cells_read.append(CellReadProvenance(**raw_cr))
+                cr = CellReadProvenance(**raw_cr)
+                if is_live_model:
+                    cr.purpose = f"[model-reported] {cr.purpose}".strip()
+                norm_cells_read.append(cr)
             except Exception:
                 pass
-    # Only record reads that actually happened. The active selection was read by the Office.js
-    # adapter and sent in `context`; model citations are claims, not reads, so they are not copied here.
-    if is_live_model:
-        for cr in norm_cells_read:
-            cr.purpose = f"[model-reported] {cr.purpose}".strip()
+    # Only record reads that actually happened (tool executions + active selection read by add-in).
     if not norm_cells_read and host_app == "excel" and context and context.selection:
         ref_str = context.selection if "!" in context.selection else f"'{context.active_view or 'Sheet1'}'!{context.selection}"
         norm_cells_read.append(
@@ -1537,7 +1640,7 @@ async def run_gemini_agent_turn(
             )
         )
 
-    norm_trace: list[HarnessStep] = []
+    norm_trace: list[HarnessStep] = [HarnessStep(**t) for t in tool_recorder.trace]
     for raw_t in result_dict.get("harness_trace", []):
         if isinstance(raw_t, dict):
             try:

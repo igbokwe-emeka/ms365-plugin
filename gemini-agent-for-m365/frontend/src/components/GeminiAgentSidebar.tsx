@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { geminiAgentApi } from '../api/client';
 import type { OfficeHostBridge } from '../office/bridge';
+import { executeLiveOfficeTool } from '../office/tools';
 import type {
   ConnectorState,
   ExecutionMode,
@@ -205,6 +206,24 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
         setDocuments((prev) =>
           prev.some((d) => d.id === ev.document.id) ? prev : [ev.document, ...prev]
         );
+      } else if (ev.type === 'tool_request' && ev.request_id && ev.tool) {
+        executeLiveOfficeTool(bridge.hostApp, String(ev.tool), ev.args || {})
+          .then((result) => {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'tool_response', request_id: ev.request_id, result }));
+            }
+          })
+          .catch((err) => {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: 'tool_response',
+                  request_id: ev.request_id,
+                  result: { ok: false, error: err?.message || String(err) },
+                })
+              );
+            }
+          });
       }
     });
 

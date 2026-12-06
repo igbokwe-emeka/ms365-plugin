@@ -4,6 +4,15 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_PORT="${GEMINI_AGENT_BACKEND_PORT:-8787}"
 
+# Demo mode serves the scripted One Midtown Plaza engine and fixture connectors.
+# On by default for the browser simulator; off by default for live Office (--https),
+# where every answer must come from a real model. An explicit env value always wins.
+if [[ "${1:-}" == "--https" ]]; then
+  export GEMINI_AGENT_DEMO_MODE="${GEMINI_AGENT_DEMO_MODE:-0}"
+else
+  export GEMINI_AGENT_DEMO_MODE="${GEMINI_AGENT_DEMO_MODE:-1}"
+fi
+
 cleanup() {
   echo ""
   echo "Stopping GeminiAgent for Microsoft 365 services..."
@@ -15,6 +24,9 @@ echo "============================================================"
 echo "  GeminiAgent for Microsoft 365"
 echo "  Excel · PowerPoint · Word · Outlook"
 echo "============================================================"
+if [[ "$GEMINI_AGENT_DEMO_MODE" == "1" ]]; then
+  echo "! DEMO MODE: scripted answers and fixture connectors are enabled (not a real model)."
+fi
 
 # Start Python FastAPI backend
 (

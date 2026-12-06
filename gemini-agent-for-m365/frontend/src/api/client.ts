@@ -19,11 +19,39 @@ import type {
 const API_BASE =
   (import.meta as any).env?.VITE_GEMINI_AGENT_API_URL?.replace(/\/$/, '') || '';
 
+const TOKEN_STORAGE_KEY = 'geminiAgentApiToken';
+
+/** Bearer token for backends running with GEMINI_AGENT_API_TOKENS. Empty in local single-user mode. */
+export function getApiToken(): string {
+  try {
+    const stored = window.localStorage.getItem(TOKEN_STORAGE_KEY);
+    if (stored) return stored;
+  } catch {
+    // storage unavailable (private window / Office webview restrictions)
+  }
+  return ((import.meta as any).env?.VITE_GEMINI_AGENT_API_TOKEN as string) || '';
+}
+
+export function setApiToken(token: string): void {
+  try {
+    if (token) window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    else window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+function authHeaders(): Record<string, string> {
+  const token = getApiToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
       ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
+      ...authHeaders(),
       ...(init?.headers || {}),
     },
   });
@@ -142,7 +170,7 @@ export const geminiAgentApi = {
   exportArtifact: async (fmt: 'xlsx' | 'docx' | 'pptx', sessionId: string, title: string, data: Record<string, any>) => {
     const res = await fetch(`${API_BASE}/api/export/${fmt}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
       body: JSON.stringify({ session_id: sessionId, title, data }),
     });
     if (!res.ok) throw new Error(`Export failed (${res.status})`);
@@ -161,7 +189,9 @@ export const geminiAgentApi = {
     try {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const host = API_BASE ? new URL(API_BASE).host : window.location.host;
-      const ws = new WebSocket(`${proto}//${host}/ws/session/${sessionId}`);
+      const token = getApiToken();
+      const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+      const ws = new WebSocket(`${proto}//${host}/ws/session/${encodeURIComponent(sessionId)}${qs}`);
       ws.onmessage = (msg) => {
         try {
           onEvent(JSON.parse(msg.data));

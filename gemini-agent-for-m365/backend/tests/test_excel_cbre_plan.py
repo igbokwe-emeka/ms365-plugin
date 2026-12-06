@@ -79,7 +79,8 @@ def test_suite_a_live_cbre_underwriting_model_and_manifests():
     assert r.status_code == 200
     msg = r.json()["assistant_message"]
     assert "14.52%" in msg["content"]
-    assert len(msg["cells_read"]) >= 2  # Req #12 provenance guaranteed
+    # Req #12: provenance lists only real reads. Model citations are no longer copied in as "reads".
+    assert [c["ref"] for c in msg["cells_read"]] == ["'Executive_Dashboard'!C36"]
     assert msg["actions"][0]["auto_applicable"] is False  # Step-by-step pauses!
 
 
@@ -429,7 +430,8 @@ def test_suite_j_step_by_step_vs_automatic_mode_and_provenance():
     ).json()["assistant_message"]
     assert r_step["execution_mode"] == "step_by_step"
     assert r_step["actions"][0]["auto_applicable"] is False
-    assert len(r_step["cells_read"]) >= 2
+    # No Office context was sent, so nothing was read: provenance must be empty, not synthesised.
+    assert r_step["cells_read"] == []
 
     # Automatic mode -> low-risk unlocked Excel input edit qualifies (auto_applicable=True)
     r_auto = client.post(

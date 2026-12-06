@@ -77,21 +77,27 @@ def get_skill(name: str) -> SkillDefinition | None:
 
 def create_skill(req: CreateSkillRequest) -> SkillDefinition:
     slug = _slugify(req.name)
+    if slug in BUILTIN_SKILLS:
+        raise PermissionError(f"Built-in governed skill '{slug}' cannot be overwritten.")
     folder = SKILLS_DIR / slug
     folder.mkdir(parents=True, exist_ok=True)
     slash = f"/{slug}"
-    apps_str = ", ".join(req.apps)
+    # safe_dump quotes/escapes values, so a newline in a title or description cannot inject
+    # extra front-matter keys (e.g. a forged `name:` overriding a built-in skill).
+    meta = {
+        "name": slug,
+        "title": " ".join(req.title.split()),
+        "category": " ".join(req.category.split()),
+        "apps": [a for a in req.apps if a in VALID_APPS],
+        "slash_command": slash,
+        "description": " ".join(req.description.split()),
+    }
     frontmatter = (
-        f"---\n"
-        f"name: {slug}\n"
-        f"title: {req.title.strip()}\n"
-        f"category: {req.category.strip()}\n"
-        f"apps: [{apps_str}]\n"
-        f"slash_command: {slash}\n"
-        f"description: {req.description.strip()}\n"
-        f"---\n\n"
-        f"# {req.title.strip()}\n\n"
-        f"{req.instructions.strip()}\n"
+        "---\n"
+        + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True)
+        + "---\n\n"
+        + f"# {meta['title']}\n\n"
+        + f"{req.instructions.strip()}\n"
     )
     skill_md = folder / "SKILL.md"
     skill_md.write_text(frontmatter, encoding="utf-8")

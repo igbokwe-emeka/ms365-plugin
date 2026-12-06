@@ -42,10 +42,25 @@ GEMINI_AGENT_SANDBOX_CLI = (
 
 MAX_UPLOAD_BYTES = int(os.environ.get("GEMINI_AGENT_MAX_UPLOAD_BYTES", str(25 * 1024 * 1024)))
 
-_cors_env = os.environ.get("GEMINI_AGENT_CORS_ORIGINS", "*").strip()
+_DEFAULT_CORS = "http://localhost:5173,http://127.0.0.1:5173,https://localhost:3000,https://127.0.0.1:3000"
+# Default to the local dev origins, not "*". Set "*" explicitly only if you understand the exposure.
+_cors_env = os.environ.get("GEMINI_AGENT_CORS_ORIGINS", _DEFAULT_CORS).strip() or _DEFAULT_CORS
 CORS_ORIGINS: list[str] = (
     ["*"] if _cors_env == "*" else [o.strip() for o in _cors_env.split(",") if o.strip()]
 )
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def demo_mode_enabled() -> bool:
+    """Demo mode enables the scripted One Midtown Plaza engine, fixture connectors and seeded deal metrics.
+
+    Read at call time (not import time) so tests and operators can toggle it without a restart of the module.
+    Off by default: production never serves scripted answers.
+    """
+    return _env_flag("GEMINI_AGENT_DEMO_MODE")
 
 
 def _infer_default_provider() -> str:

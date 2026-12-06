@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from .config import GEMINI_AGENT_SANDBOX_CLI, WORKSPACE_ROOT
+from .config import GEMINI_AGENT_SANDBOX_CLI, WORKSPACE_ROOT, demo_mode_enabled
 from .db import get_connector_overrides, save_connector_overrides
 from .models import ConnectorState
+
+# Connectors with no real client behind them: their grounding is fixture text.
+_FIXTURE_ONLY_CONNECTORS = {"m365_graph_mcp", "bigquery_cre_mcp", "notebooklm_enterprise"}
 
 
 def list_connectors() -> list[ConnectorState]:
@@ -69,9 +72,21 @@ def list_connectors() -> list[ConnectorState]:
         },
     ]
 
+    demo = demo_mode_enabled()
     result: list[ConnectorState] = []
     for item in defaults:
+        if item["id"] in _FIXTURE_ONLY_CONNECTORS and not demo:
+            # No client exists for these services yet. Report that honestly instead of "connected",
+            # and keep them out of grounding so the model never cites fixture text as retrieved data.
+            item = {
+                **item,
+                "default_enabled": False,
+                "status": "needs_config",
+                "details": "Not implemented: demo fixture only (set GEMINI_AGENT_DEMO_MODE=1 to preview).",
+            }
         enabled = overrides.get(item["id"], item["default_enabled"])
+        if item["id"] in _FIXTURE_ONLY_CONNECTORS and not demo:
+            enabled = False
         result.append(
             ConnectorState(
                 id=item["id"],
@@ -94,6 +109,13 @@ def toggle_connector(connector_id: str, enabled: bool) -> list[ConnectorState]:
 
 
 def get_connector_grounding_notes(enabled_ids: list[str] | None = None) -> list[str]:
+    """Return connector grounding text for the prompt.
+
+    Every note below is a hard-coded fixture, not data retrieved from a live system, so notes are
+    only emitted in demo mode. Real connectors must return retrieved content with its source.
+    """
+    if not demo_mode_enabled():
+        return []
     connectors = list_connectors()
     active = [c for c in connectors if (c.id in enabled_ids if enabled_ids else c.enabled)]
     notes: list[str] = []

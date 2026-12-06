@@ -1,6 +1,15 @@
 from __future__ import annotations
 
-import pytest
+import os
+
+# The legacy suites exercise the scripted demo engine and multi-user ACLs via the user header.
+# Both are now opt-in, so enable them explicitly (before the app is imported).
+# tests/test_security_and_honesty.py turns them off per-test with monkeypatch.
+os.environ.setdefault("GEMINI_AGENT_DEMO_MODE", "1")
+os.environ.setdefault("GEMINI_AGENT_TRUST_USER_HEADER", "1")
+os.environ.pop("GEMINI_AGENT_API_TOKENS", None)
+
+import pytest  # noqa: E402
 
 from app.db import get_settings, save_settings
 

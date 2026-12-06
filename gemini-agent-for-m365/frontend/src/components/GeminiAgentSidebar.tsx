@@ -328,12 +328,25 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
 
   const handleToggleSharing = async () => {
     const nextScope: SharingScope = sharingScope === 'private' ? 'team_acl' : 'private';
+    let collaborators: string[] = [];
+    if (nextScope === 'team_acl') {
+      // Name each collaborator explicitly: the backend rejects wildcard ('*') sharing.
+      const raw = window.prompt('Share this session with (comma-separated user IDs / emails):', '') || '';
+      collaborators = raw
+        .split(',')
+        .map((u) => u.trim())
+        .filter((u) => u && u !== '*');
+      if (collaborators.length === 0) {
+        showToast('Sharing unchanged: no collaborators entered.');
+        return;
+      }
+    }
     try {
-      await geminiAgentApi.updateSharing(sessionId, nextScope, nextScope === 'team_acl' ? ['*'] : []);
+      await geminiAgentApi.updateSharing(sessionId, nextScope, collaborators);
       setSharingScope(nextScope);
       showToast(
         nextScope === 'team_acl'
-          ? 'Context sharing enabled for authorized workbook collaborators.'
+          ? `Context shared with ${collaborators.length} named collaborator(s).`
           : 'Context set to Private (visible only to you).'
       );
     } catch (err: any) {

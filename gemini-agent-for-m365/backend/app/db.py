@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
-from .config import DB_PATH, DEFAULT_SETTINGS
+from .config import DB_PATH, DEFAULT_SETTINGS, demo_mode_enabled
 
 
 def utc_now() -> str:
@@ -168,27 +168,9 @@ def ensure_session(
         row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
         if row:
             return dict(row)
-        initial_metrics = {
-            "property_name": "One Midtown Plaza (Class-A Office & Retail)",
-            "market": "Austin, TX — Downtown CBD",
-            "total_rsf": 285000,
-            "active_scenario": "1: Base Case",
-            "purchase_price": 162500000,
-            "year1_noi": 11133282,
-            "going_in_cap_rate": 0.068513,
-            "exit_cap_rate": 0.0625,
-            "rent_growth": 0.0325,
-            "sized_senior_loan": 101562500,
-            "mezz_debt": 12187500,
-            "min_hold_dscr": 1.661,
-            "unlevered_irr": 0.1090,
-            "levered_irr": 0.1667,
-            "equity_multiple": 2.12,
-            "lp_net_irr": 0.1538,
-            "in_place_occupancy": 0.9158,
-            "vacant_rsf": 24000,
-            "last_synced_from": "excel",
-        }
+        # Deal-specific seed metrics are demo fixtures only; real sessions start empty so the
+        # model is never fed another asset's numbers as "reconciled metrics".
+        initial_metrics = dict(_DEMO_SEED_METRICS) if demo_mode_enabled() else {}
         conn.execute(
             """
             INSERT INTO sessions (
@@ -211,6 +193,29 @@ def ensure_session(
         }
 
 
+_DEMO_SEED_METRICS: dict[str, Any] = {
+            "property_name": "One Midtown Plaza (Class-A Office & Retail)",
+            "market": "Austin, TX — Downtown CBD",
+            "total_rsf": 285000,
+            "active_scenario": "1: Base Case",
+            "purchase_price": 162500000,
+            "year1_noi": 11133282,
+            "going_in_cap_rate": 0.068513,
+            "exit_cap_rate": 0.0625,
+            "rent_growth": 0.0325,
+            "sized_senior_loan": 101562500,
+            "mezz_debt": 12187500,
+            "min_hold_dscr": 1.661,
+            "unlevered_irr": 0.1090,
+            "levered_irr": 0.1667,
+            "equity_multiple": 2.12,
+            "lp_net_irr": 0.1538,
+            "in_place_occupancy": 0.9158,
+            "vacant_rsf": 24000,
+    "last_synced_from": "excel",
+}
+
+
 def get_session_meta(session_id: str) -> dict[str, Any] | None:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
@@ -226,7 +231,8 @@ def can_user_access_session(session_id: str, user_id: str) -> bool:
     """Enforces CBRE Req #14/#15: sessions are private to owner by default unless explicitly team-shared."""
     meta = get_session_meta(session_id)
     if meta is None:
-        return True
+        # Unknown sessions are never readable; callers create them first via ensure_session.
+        return False
     if session_id == "default-deal-session" and user_id == "local-user":
         return True
     if meta.get("owner_user_id", "local-user") == user_id:
@@ -245,6 +251,10 @@ def update_session_sharing(session_id: str, owner_user_id: str, sharing_scope: s
         raise PermissionError("Only the session owner may modify sharing settings.")
     now = utc_now()
     clean_users = sorted({u.strip() for u in shared_with_users if u.strip()}) if sharing_scope == "team_acl" else []
+    if "*" in clean_users:
+        raise ValueError("Wildcard sharing ('*') is not allowed; list each collaborator explicitly.")
+    if sharing_scope == "team_acl" and not clean_users:
+        raise ValueError("Team sharing requires at least one named collaborator.")
     with get_conn() as conn:
         conn.execute(
             "UPDATE sessions SET sharing_scope = ?, shared_with_users_json = ?, updated_at = ? WHERE id = ?",
@@ -275,7 +285,7 @@ def list_sessions(user_id: str = "local-user") -> list[dict[str, Any]]:
 
 
 def create_session(title: str, owner_user_id: str = "local-user", workbook_fingerprint: str = "") -> dict[str, Any]:
-    sid = f"gemini-agent-{uuid.uuid4().hex[:8]}"
+    sid = f"gemini-agent-{uuid.uuid4().hex}"  # full 128-bit id: session ids gate WebSocket subscriptions
     row = ensure_session(sid, title, owner_user_id=owner_user_id, workbook_fingerprint=workbook_fingerprint)
     return {
         "id": row["id"],

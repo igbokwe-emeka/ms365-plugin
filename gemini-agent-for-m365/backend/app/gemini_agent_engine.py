@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 
-from .config import WORKSPACE_ROOT
+from .config import WORKSPACE_ROOT, demo_mode_enabled
 from .connectors import get_connector_grounding_notes
 from .db import (
     get_context_snapshots,
@@ -1389,7 +1389,29 @@ async def run_gemini_agent_turn(
         else:
             fallback_note = info
 
-    if not result_dict:
+    is_live_model = bool(result_dict)
+    if not result_dict and not demo_mode_enabled():
+        # Never substitute scripted domain answers for a real model response outside demo mode.
+        if provider == "local_sandbox" or not fallback_note:
+            reason = (
+                "No model provider is configured. Set `GEMINI_AGENT_PROVIDER` "
+                "(`gemini_agent`, `vertex_ai`, `gemini_api` or `gemini_enterprise`) with credentials in Settings or `.env`. "
+                "The scripted sandbox engine is available only with `GEMINI_AGENT_DEMO_MODE=1`."
+            )
+            provider_label = "not_configured"
+        else:
+            reason = f"The model call failed, so no answer was generated. Details: {fallback_note}"
+            provider_label = f"error:{provider}"
+        result_dict = {
+            "content": f"### No answer generated\n\n{reason}",
+            "citations": [],
+            "cells_read": [],
+            "actions": [],
+            "harness_trace": [
+                {"stage": "Stage 1", "label": "Model Call", "status": "skipped", "detail": reason[:300]},
+            ],
+        }
+    elif not result_dict:
         result_dict = _run_deterministic_gemini_agent_engine(
             prompt=prompt,
             host_app=host_app,
@@ -1403,7 +1425,7 @@ async def run_gemini_agent_turn(
             workbook_contexts=workbook_contexts,
             execution_mode=execution_mode,
         )
-        provider_label = "gemini_agent_sandbox_engine" if not fallback_note else "gemini_agent_sandbox_engine (fallback)"
+        provider_label = "demo_scripted_engine" if not fallback_note else "demo_scripted_engine (fallback after model error)"
 
     # Normalize proposed actions & apply risk-tiered Step-by-Step vs Automatic policy (CBRE Req #11 & #13)
     norm_actions: list[ProposedAction] = []
@@ -1458,34 +1480,22 @@ async def run_gemini_agent_turn(
                 norm_cells_read.append(CellReadProvenance(**raw_cr))
             except Exception:
                 pass
-    if not norm_cells_read and host_app == "excel":
-        active_wb_name = (context.file_name if context and context.file_name else "CBRE_Institutional_CRE_Underwriting_Model.xlsm")
-        seen_refs: set[str] = set()
-        if context and context.selection:
-            ref_str = context.selection if "!" in context.selection else f"'{context.active_view or 'Sheet1'}'!{context.selection}"
-            seen_refs.add(ref_str)
-            norm_cells_read.append(
-                CellReadProvenance(
-                    workbook=active_wb_name,
-                    sheet=context.active_view or "",
-                    ref=ref_str,
-                    purpose="Active user selection read",
-                    snippet=context.summary[:120],
-                )
+    # Only record reads that actually happened. The active selection was read by the Office.js
+    # adapter and sent in `context`; model citations are claims, not reads, so they are not copied here.
+    if is_live_model:
+        for cr in norm_cells_read:
+            cr.purpose = f"[model-reported] {cr.purpose}".strip()
+    if not norm_cells_read and host_app == "excel" and context and context.selection:
+        ref_str = context.selection if "!" in context.selection else f"'{context.active_view or 'Sheet1'}'!{context.selection}"
+        norm_cells_read.append(
+            CellReadProvenance(
+                workbook=context.file_name or "",
+                sheet=context.active_view or "",
+                ref=ref_str,
+                purpose="Active user selection read by the add-in",
+                snippet=context.summary[:120],
             )
-        for cit in norm_citations:
-            if cit.app == "excel" and cit.ref and cit.ref not in seen_refs:
-                seen_refs.add(cit.ref)
-                sheet_m = re.match(r"^(?:\[[^\]]+\])?'?([^'!]+)'?!", cit.ref)
-                norm_cells_read.append(
-                    CellReadProvenance(
-                        workbook=active_wb_name,
-                        sheet=sheet_m.group(1) if sheet_m else "",
-                        ref=cit.ref,
-                        purpose=cit.label,
-                        snippet=cit.snippet,
-                    )
-                )
+        )
 
     norm_trace: list[HarnessStep] = []
     for raw_t in result_dict.get("harness_trace", []):
@@ -1501,18 +1511,19 @@ async def run_gemini_agent_turn(
             HarnessStep(stage="Stage 3", label="Reviewable Action Synthesis", status="done", detail=f"Generated {len(norm_actions)} Office action(s) · {len(norm_cells_read)} cell range(s) read"),
         ]
 
+    # QA entries are shown only when something produced them. A live model's QA is its own claim,
+    # so it is downgraded to INFO and labelled; nothing defaults to PASS.
     norm_qa: list[QACheck] = []
     for raw_q in result_dict.get("qa_certificate", []):
         if isinstance(raw_q, dict):
             try:
-                norm_qa.append(QACheck(**raw_q))
+                qa = QACheck(**raw_q)
             except Exception:
-                pass
-    if not norm_qa:
-        norm_qa = [
-            QACheck(dimension="Human-in-the-Loop Control", status="PASS", telemetry=f"Mode={execution_mode}; high-risk/protected writes always gated"),
-            QACheck(dimension="Cell-Level Provenance", status="PASS", telemetry=f"{len(norm_cells_read)} source cell range(s) logged"),
-        ]
+                continue
+            if is_live_model:
+                qa.status = "INFO"
+                qa.telemetry = f"Self-reported by model, not independently verified: {qa.telemetry}"
+            norm_qa.append(qa)
 
     # Update shared metrics if returned
     metric_updates = result_dict.get("shared_metrics_updates") or {}

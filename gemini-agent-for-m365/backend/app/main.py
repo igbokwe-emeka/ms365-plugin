@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -56,9 +56,20 @@ from .models import (
 from .sandbox_bridge import export_excel_artifact, export_pptx_artifact, export_word_artifact
 from .skills_registry import create_skill, delete_skill, list_skills, update_skill
 from .gemini_agent_engine import get_gemini_agent_status, run_gemini_agent_turn
+from .config import demo_mode_enabled
+from .security import Principal, auth_mode, get_principal, log_auth_mode, require_admin, resolve_principal
 from .workspace_loader import load_full_bootstrap
 
 init_db()
+log_auth_mode()
+
+
+def _require_session_access(session_id: str, principal: Principal, create: bool = True) -> None:
+    """Create the session for the caller if it does not exist yet, then enforce the ACL."""
+    if create:
+        ensure_session(session_id, owner_user_id=principal.user_id)
+    if not can_user_access_session(session_id, principal.user_id):
+        raise HTTPException(status_code=403, detail="Private session access denied.")
 
 app = FastAPI(
     title="GeminiAgent for Microsoft 365 — Cross-App Orchestration API",
@@ -166,37 +177,42 @@ def health() -> dict[str, Any]:
         "service": "GeminiAgent for Microsoft 365",
         "provider": s.get("provider", "local_sandbox"),
         "model": s.get("model", "gemini-2.5-pro"),
-        "gcp_project": s.get("gcp_project", ""),
-        "gemini_agent_id": s.get("gemini_agent_id", ""),
+        "demo_mode": demo_mode_enabled(),
         "timestamp": utc_now(),
     }
 
 
 @app.get("/api/gemini-agent/status")
-async def gemini_agent_status() -> dict[str, Any]:
+async def gemini_agent_status(_: Principal = Depends(get_principal)) -> dict[str, Any]:
     """Verify live connection to GeminiAgent in the configured Google Cloud project."""
     return await get_gemini_agent_status(get_settings())
 
 
 @app.get("/api/workspace/bootstrap")
-def workspace_bootstrap() -> dict[str, Any]:
+def workspace_bootstrap(_: Principal = Depends(get_principal)) -> dict[str, Any]:
     """Returns real workspace XLSM + PPTX + synchronized Word IC Memo & Outlook Inbox state."""
     return load_full_bootstrap()
 
 
 @app.get("/api/settings")
-def api_get_settings() -> dict[str, Any]:
+def api_get_settings(_: Principal = Depends(get_principal)) -> dict[str, Any]:
+    return _masked_settings()
+
+
+def _masked_settings() -> dict[str, Any]:
     s = dict(get_settings())
     # Mask API key when returning to client while preserving configured indicator
     raw_key = s.get("gemini_api_key", "")
     s["gemini_api_key_configured"] = bool(raw_key)
-    if raw_key and len(raw_key) > 8:
-        s["gemini_api_key"] = f"{raw_key[:4]}••••••••{raw_key[-4:]}"
+    if raw_key:
+        s["gemini_api_key"] = f"••••••••{raw_key[-4:]}" if len(raw_key) > 12 else "••••••••"
+    s["demo_mode"] = demo_mode_enabled()
+    s["auth_mode"] = auth_mode()
     return s
 
 
 @app.put("/api/settings")
-def api_put_settings(payload: ProviderSettings) -> dict[str, Any]:
+def api_put_settings(payload: ProviderSettings, principal: Principal = Depends(require_admin)) -> dict[str, Any]:
     existing = get_settings()
     data = payload.model_dump()
     # Keep existing secret if masked value echoed back
@@ -207,34 +223,34 @@ def api_put_settings(payload: ProviderSettings) -> dict[str, Any]:
         "default-deal-session",
         "outlook",
         "settings_updated",
-        f"Switched GeminiAgent backend provider to {saved['provider']} ({saved['model']})",
+        f"User '{principal.user_id}' switched GeminiAgent backend provider to {saved['provider']} ({saved['model']})",
         {"provider": saved["provider"], "zero_data_retention": saved.get("zero_data_retention", True)},
     )
-    return api_get_settings()
+    return _masked_settings()
 
 
 @app.get("/api/sessions")
-def api_list_sessions(x_gemini_agent_user: str = Header("local-user", alias="X-GeminiAgent-User")) -> list[dict[str, Any]]:
-    return list_sessions(user_id=x_gemini_agent_user)
+def api_list_sessions(principal: Principal = Depends(get_principal)) -> list[dict[str, Any]]:
+    return list_sessions(user_id=principal.user_id)
 
 
 @app.post("/api/sessions")
 def api_create_session(
     body: dict[str, str],
-    x_gemini_agent_user: str = Header("local-user", alias="X-GeminiAgent-User"),
+    principal: Principal = Depends(get_principal),
 ) -> dict[str, Any]:
     title = (body.get("title") or "New Cross-App Session").strip()
     fingerprint = (body.get("workbook_fingerprint") or "").strip()
-    return create_session(title, owner_user_id=x_gemini_agent_user, workbook_fingerprint=fingerprint)
+    return create_session(title, owner_user_id=principal.user_id, workbook_fingerprint=fingerprint)
 
 
 @app.get("/api/sessions/{session_id}")
 def api_get_session(
     session_id: str,
-    x_gemini_agent_user: str = Header("local-user", alias="X-GeminiAgent-User"),
+    principal: Principal = Depends(get_principal),
 ) -> dict[str, Any]:
-    ensure_session(session_id, owner_user_id=x_gemini_agent_user)
-    if not can_user_access_session(session_id, x_gemini_agent_user):
+    ensure_session(session_id, owner_user_id=principal.user_id)
+    if not can_user_access_session(session_id, principal.user_id):
         raise HTTPException(status_code=403, detail="Private session: context sharing is not enabled for this user.")
     meta = get_session_meta(session_id) or {}
     return {
@@ -255,20 +271,22 @@ def api_get_session(
 async def api_update_session_sharing(
     session_id: str,
     body: SharingUpdateRequest,
-    x_gemini_agent_user: str = Header("local-user", alias="X-GeminiAgent-User"),
+    principal: Principal = Depends(get_principal),
 ) -> dict[str, Any]:
     try:
-        updated = update_session_sharing(session_id, x_gemini_agent_user, body.sharing_scope, body.shared_with_users)
+        updated = update_session_sharing(session_id, principal.user_id, body.sharing_scope, body.shared_with_users)
     except KeyError:
         raise HTTPException(status_code=404, detail="Session not found")
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
     add_audit_event(
         session_id,
         "excel",
         "sharing_updated",
-        f"Owner '{x_gemini_agent_user}' set context sharing to '{body.sharing_scope}' ({len(updated.get('shared_with_users', []))} collaborator(s))",
+        f"Owner '{principal.user_id}' set context sharing to '{body.sharing_scope}' ({len(updated.get('shared_with_users', []))} collaborator(s))",
         {"sharing_scope": body.sharing_scope, "shared_with_users": updated.get("shared_with_users", [])},
     )
     await hub.broadcast(session_id, {"type": "sharing_updated", "sharing_scope": body.sharing_scope, "shared_with_users": updated.get("shared_with_users", [])})
@@ -278,11 +296,9 @@ async def api_update_session_sharing(
 @app.get("/api/sessions/{session_id}/workbooks")
 def api_list_workbooks(
     session_id: str,
-    x_gemini_agent_user: str = Header("local-user", alias="X-GeminiAgent-User"),
+    principal: Principal = Depends(get_principal),
 ) -> list[dict[str, Any]]:
-    ensure_session(session_id, owner_user_id=x_gemini_agent_user)
-    if not can_user_access_session(session_id, x_gemini_agent_user):
-        raise HTTPException(status_code=403, detail="Private session access denied.")
+    _require_session_access(session_id, principal)
     return list_workbook_contexts(session_id)
 
 
@@ -290,11 +306,9 @@ def api_list_workbooks(
 async def api_push_context(
     session_id: str,
     snapshot: OfficeContextSnapshot,
-    x_gemini_agent_user: str = Header("local-user", alias="X-GeminiAgent-User"),
+    principal: Principal = Depends(get_principal),
 ) -> dict[str, Any]:
-    ensure_session(session_id, owner_user_id=x_gemini_agent_user)
-    if not can_user_access_session(session_id, x_gemini_agent_user):
-        raise HTTPException(status_code=403, detail="Private session access denied.")
+    _require_session_access(session_id, principal)
     snap_dict = snapshot.model_dump()
     upsert_context_snapshot(session_id, snap_dict)
     workbooks = list_workbook_contexts(session_id) if snapshot.host_app == "excel" else []
@@ -314,11 +328,9 @@ async def api_push_context(
 async def api_chat(
     session_id: str,
     req: ChatRequest,
-    x_gemini_agent_user: str = Header("local-user", alias="X-GeminiAgent-User"),
+    principal: Principal = Depends(get_principal),
 ) -> ChatResponse:
-    ensure_session(session_id, owner_user_id=x_gemini_agent_user)
-    if not can_user_access_session(session_id, x_gemini_agent_user):
-        raise HTTPException(status_code=403, detail="Private session access denied.")
+    _require_session_access(session_id, principal)
     if req.context:
         upsert_context_snapshot(session_id, req.context.model_dump())
 
@@ -350,7 +362,7 @@ async def api_chat(
         "chat_turn",
         f"[{req.host_app.upper()} · {req.execution_mode}] {req.prompt[:110]}",
         {
-            "user_id": x_gemini_agent_user,
+            "user_id": principal.user_id,
             "provider": assistant_msg.provider_used,
             "execution_mode": req.execution_mode,
             "cells_read_count": len(assistant_msg.cells_read),
@@ -379,10 +391,9 @@ async def api_update_action_status(
     session_id: str,
     action_id: str,
     body: ActionStatusUpdate,
-    x_gemini_agent_user: str = Header("local-user", alias="X-GeminiAgent-User"),
+    principal: Principal = Depends(get_principal),
 ) -> dict[str, Any]:
-    if not can_user_access_session(session_id, x_gemini_agent_user):
-        raise HTTPException(status_code=403, detail="Private session access denied.")
+    _require_session_access(session_id, principal, create=False)
     updated = update_action_status(session_id, action_id, body.status)
     if not updated:
         raise HTTPException(status_code=404, detail="Action not found")
@@ -397,7 +408,7 @@ async def api_update_action_status(
         session_id,
         updated.get("app", "excel"),
         f"action_{body.status}",
-        f"User '{x_gemini_agent_user}' {body.status.upper()} '{updated.get('title', action_id)}' in {updated.get('app', '').upper()}",
+        f"User '{principal.user_id}' {body.status.upper()} '{updated.get('title', action_id)}' in {updated.get('app', '').upper()}",
         {"action_id": action_id, "action_type": updated.get("action_type"), "applied_details": body.applied_details},
     )
     await hub.broadcast(
@@ -417,11 +428,9 @@ async def api_upload_document(
     session_id: str,
     host_app: HostApp = Form("excel"),
     file: UploadFile = File(...),
-    x_gemini_agent_user: str = Header("local-user", alias="X-GeminiAgent-User"),
+    principal: Principal = Depends(get_principal),
 ) -> dict[str, Any]:
-    ensure_session(session_id, owner_user_id=x_gemini_agent_user)
-    if not can_user_access_session(session_id, x_gemini_agent_user):
-        raise HTTPException(status_code=403, detail="Private session access denied.")
+    _require_session_access(session_id, principal)
     raw = await file.read()
     if len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(
@@ -458,11 +467,13 @@ async def api_upload_document(
 @app.post("/api/models/memory")
 def api_save_model_memory(
     req: ModelMemoryCreateRequest,
-    x_gemini_agent_user: str = Header("local-user", alias="X-GeminiAgent-User"),
+    principal: Principal = Depends(get_principal),
 ) -> dict[str, Any]:
+    if "*" in (req.shared_with_users or []):
+        raise HTTPException(status_code=422, detail="Wildcard sharing ('*') is not allowed.")
     mem = save_model_memory(
         workbook_fingerprint=req.workbook_fingerprint,
-        owner_user_id=x_gemini_agent_user,
+        owner_user_id=principal.user_id,
         model_name=req.model_name,
         period_label=req.period_label,
         summary=req.summary,
@@ -475,7 +486,7 @@ def api_save_model_memory(
         "excel",
         "model_memory_saved",
         f"Saved recurring model memory for '{req.model_name or req.workbook_fingerprint}' ({req.period_label})",
-        {"owner_user_id": x_gemini_agent_user, "sharing_scope": req.sharing_scope},
+        {"owner_user_id": principal.user_id, "sharing_scope": req.sharing_scope},
     )
     return mem
 
@@ -483,30 +494,33 @@ def api_save_model_memory(
 @app.get("/api/models/{fingerprint}/memory")
 def api_get_model_memory(
     fingerprint: str,
-    x_gemini_agent_user: str = Header("local-user", alias="X-GeminiAgent-User"),
+    principal: Principal = Depends(get_principal),
 ) -> list[dict[str, Any]]:
-    return list_model_memory(fingerprint, user_id=x_gemini_agent_user)
+    return list_model_memory(fingerprint, user_id=principal.user_id)
 
 
 @app.get("/api/skills")
-def api_list_skills(host_app: str | None = None) -> list[dict[str, Any]]:
+def api_list_skills(host_app: str | None = None, _: Principal = Depends(get_principal)) -> list[dict[str, Any]]:
     return [s.model_dump() for s in list_skills(host_app)]
 
 
 @app.post("/api/skills")
-def api_create_skill(req: CreateSkillRequest) -> dict[str, Any]:
-    created = create_skill(req)
+def api_create_skill(req: CreateSkillRequest, principal: Principal = Depends(require_admin)) -> dict[str, Any]:
+    try:
+        created = create_skill(req)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     add_audit_event(
         "default-deal-session",
         req.apps[0] if req.apps else "excel",
         "skill_created",
-        f"Saved reusable SKILL.md '{created.slash_command}' across {', '.join(created.apps)}",
+        f"User '{principal.user_id}' saved reusable SKILL.md '{created.slash_command}' across {', '.join(created.apps)}",
     )
     return created.model_dump()
 
 
 @app.put("/api/skills/{skill_name}")
-def api_update_skill(skill_name: str, req: CreateSkillRequest) -> dict[str, Any]:
+def api_update_skill(skill_name: str, req: CreateSkillRequest, _: Principal = Depends(require_admin)) -> dict[str, Any]:
     try:
         updated = update_skill(skill_name, req)
     except PermissionError as exc:
@@ -515,7 +529,7 @@ def api_update_skill(skill_name: str, req: CreateSkillRequest) -> dict[str, Any]
 
 
 @app.delete("/api/skills/{skill_name}")
-def api_delete_skill(skill_name: str) -> dict[str, Any]:
+def api_delete_skill(skill_name: str, _: Principal = Depends(require_admin)) -> dict[str, Any]:
     try:
         removed = delete_skill(skill_name)
     except PermissionError as exc:
@@ -526,23 +540,36 @@ def api_delete_skill(skill_name: str) -> dict[str, Any]:
 
 
 @app.get("/api/connectors")
-def api_list_connectors() -> list[dict[str, Any]]:
+def api_list_connectors(_: Principal = Depends(get_principal)) -> list[dict[str, Any]]:
     return [c.model_dump() for c in list_connectors()]
 
 
 @app.put("/api/connectors/{connector_id}")
-def api_toggle_connector(connector_id: str, body: dict[str, bool]) -> list[dict[str, Any]]:
+def api_toggle_connector(
+    connector_id: str, body: dict[str, bool], _: Principal = Depends(require_admin)
+) -> list[dict[str, Any]]:
     enabled = bool(body.get("enabled", True))
     return [c.model_dump() for c in toggle_connector(connector_id, enabled)]
 
 
 @app.get("/api/audit-log")
-def api_audit_log(limit: int = 40) -> list[dict[str, Any]]:
-    return list_audit_events(limit=limit)
+def api_audit_log(limit: int = 40, principal: Principal = Depends(get_principal)) -> list[dict[str, Any]]:
+    limit = max(1, min(limit, 500))
+    if principal.is_admin:
+        return list_audit_events(limit=limit)
+    # Non-admins only see events from sessions they can access.
+    visible = [
+        ev for ev in list_audit_events(limit=2000)
+        if can_user_access_session(ev.get("session_id", ""), principal.user_id)
+    ]
+    return visible[:limit]
 
 
 @app.post("/api/export/{fmt}")
-def api_export_artifact(fmt: str, req: ExportArtifactRequest) -> FileResponse:
+def api_export_artifact(
+    fmt: str, req: ExportArtifactRequest, principal: Principal = Depends(get_principal)
+) -> FileResponse:
+    _require_session_access(req.session_id, principal, create=False)
     fmt = fmt.lower().strip()
     data = dict(req.data)
     data.setdefault("shared_metrics", get_shared_metrics(req.session_id))
@@ -582,6 +609,20 @@ def api_download_manifest(filename: str) -> FileResponse:
 
 @app.websocket("/ws/session/{session_id}")
 async def ws_session(websocket: WebSocket, session_id: str) -> None:
+    # Browsers cannot set Authorization on a WebSocket, so the token may come as ?token=.
+    try:
+        principal = resolve_principal(
+            websocket.headers.get("authorization"),
+            websocket.headers.get("x-geminiagent-user"),
+            websocket.query_params.get("token"),
+        )
+    except HTTPException:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+    ensure_session(session_id, owner_user_id=principal.user_id)
+    if not can_user_access_session(session_id, principal.user_id):
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
     await hub.connect(session_id, websocket)
     try:
         while True:

@@ -13,12 +13,13 @@ test-results/
 __pycache__/
 *.py[cod]
 .pytest_cache/
-sobi-for-m365/backend/data/*.db
-sobi-for-m365/backend/data/exports/
+gemini-agent-for-m365/backend/data/*.db
+gemini-agent-for-m365/backend/data/exports/
 
 # Local secrets & TLS certs
 .env
 .env.*
-sobi-for-m365/certs/*.pem
-sobi-for-m365/certs/*.key
-sobi-for-m365/certs/*.srl
+!.env.example
+gemini-agent-for-m365/certs/*.pem
+gemini-agent-for-m365/certs/*.key
+gemini-agent-for-m365/certs/*.srl

@@ -59,6 +59,7 @@ from .sandbox_bridge import export_excel_artifact, export_pptx_artifact, export_
 from .skills_registry import create_skill, delete_skill, list_skills, update_skill
 from .gemini_agent_engine import get_gemini_agent_status, run_gemini_agent_turn
 from .config import demo_mode_enabled
+from .office_tools import TOOL_HOSTS
 from .security import Principal, auth_mode, get_principal, log_auth_mode, require_admin, resolve_principal
 from .workspace_loader import load_full_bootstrap
 
@@ -93,15 +94,27 @@ class SessionHub:
 
     def __init__(self) -> None:
         self.rooms: dict[str, set[WebSocket]] = {}
-        self.pending_tool_calls: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        # Live Office task panes that can execute tools, per session, in connection order (latest last).
+        self.live_panes: dict[str, list[tuple[WebSocket, str]]] = {}
+        # request_id -> (future, socket the request was sent to). Only that socket may answer.
+        self.pending_tool_calls: dict[str, tuple[asyncio.Future[dict[str, Any]], WebSocket]] = {}
 
-    async def connect(self, session_id: str, ws: WebSocket) -> None:
+    async def connect(self, session_id: str, ws: WebSocket, host_app: str | None = None, live: bool = False) -> None:
         await ws.accept()
         self.rooms.setdefault(session_id, set()).add(ws)
+        if live and host_app:
+            self.live_panes.setdefault(session_id, []).append((ws, host_app))
 
     def disconnect(self, session_id: str, ws: WebSocket) -> None:
         if session_id in self.rooms:
             self.rooms[session_id].discard(ws)
+        if session_id in self.live_panes:
+            self.live_panes[session_id] = [(s, h) for s, h in self.live_panes[session_id] if s is not ws]
+        for req_id, (fut, target) in list(self.pending_tool_calls.items()):
+            if target is ws:
+                self.pending_tool_calls.pop(req_id, None)
+                if not fut.done():
+                    fut.set_result({"ok": False, "error": "Task pane disconnected before answering."})
 
     async def broadcast(self, session_id: str, event: dict[str, Any]) -> None:
         dead: list[WebSocket] = []
@@ -113,10 +126,22 @@ class SessionHub:
         for ws in dead:
             self.disconnect(session_id, ws)
 
-    def resolve_tool_response(self, request_id: str, payload: dict[str, Any]) -> None:
-        fut = self.pending_tool_calls.pop(request_id, None)
-        if fut and not fut.done():
+    def resolve_tool_response(self, request_id: str, payload: dict[str, Any], from_ws: WebSocket) -> bool:
+        entry = self.pending_tool_calls.get(request_id)
+        if entry is None or entry[1] is not from_ws:
+            # Unknown id, or a different client trying to answer: ignore (prevents spoofed tool results).
+            return False
+        self.pending_tool_calls.pop(request_id, None)
+        fut = entry[0]
+        if not fut.done():
             fut.set_result(payload)
+        return True
+
+    def _pane_for_host(self, session_id: str, host_app: str) -> WebSocket | None:
+        for ws, host in reversed(self.live_panes.get(session_id, [])):
+            if host == host_app:
+                return ws
+        return None
 
     async def call_client_tool(
         self,
@@ -125,15 +150,21 @@ class SessionHub:
         args: dict[str, Any],
         timeout: float = 15.0,
     ) -> dict[str, Any] | None:
-        sockets = list(self.rooms.get(session_id, set()))
-        if not sockets:
+        """Run a read-only Office.js tool in the live task pane of the tool's host app.
+
+        Returns None when no live pane for that host is connected, so the caller can decide how
+        to degrade (it must not pretend a read happened).
+        """
+        host_app = TOOL_HOSTS.get(tool_name)
+        target = self._pane_for_host(session_id, host_app) if host_app else None
+        if target is None:
             return None
-        req_id = f"tool-{uuid.uuid4().hex[:12]}"
+        req_id = f"tool-{uuid.uuid4().hex}"
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
-        self.pending_tool_calls[req_id] = fut
+        self.pending_tool_calls[req_id] = (fut, target)
         try:
-            await sockets[0].send_json(
+            await target.send_json(
                 {"type": "tool_request", "request_id": req_id, "tool": tool_name, "args": args}
             )
             return await asyncio.wait_for(fut, timeout=timeout)
@@ -670,17 +701,25 @@ async def ws_session(websocket: WebSocket, session_id: str) -> None:
     if not can_user_access_session(session_id, principal.user_id):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
-    await hub.connect(session_id, websocket)
+    host_param = (websocket.query_params.get("host") or "").strip().lower()
+    host_app = host_param if host_param in ("excel", "word", "powerpoint", "outlook") else None
+    is_live = websocket.query_params.get("live") == "1"
+    await hub.connect(session_id, websocket, host_app=host_app, live=is_live)
     try:
         while True:
             raw_msg = await websocket.receive_text()
             try:
                 parsed = json.loads(raw_msg)
                 if isinstance(parsed, dict) and parsed.get("type") == "tool_response" and parsed.get("request_id"):
-                    hub.resolve_tool_response(str(parsed["request_id"]), parsed.get("result") or {"ok": False, "error": parsed.get("error", "Unknown error")})
+                    result = parsed.get("result")
+                    if not isinstance(result, dict):
+                        result = {"ok": False, "error": str(parsed.get("error", "Unknown error"))}
+                    hub.resolve_tool_response(str(parsed["request_id"]), result, websocket)
             except Exception:
                 pass
     except WebSocketDisconnect:
+        pass
+    finally:
         hub.disconnect(session_id, websocket)
 
 

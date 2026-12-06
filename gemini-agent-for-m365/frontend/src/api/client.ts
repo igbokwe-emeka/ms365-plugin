@@ -185,12 +185,21 @@ export const geminiAgentApi = {
     URL.revokeObjectURL(url);
   },
   manifestDownloadUrl: (filename: string) => `${API_BASE}/api/manifests/${filename}`,
-  connectSessionWs: (sessionId: string, onEvent: (ev: any) => void): WebSocket | null => {
+  connectSessionWs: (
+    sessionId: string,
+    onEvent: (ev: any) => void,
+    opts: { hostApp?: HostApp; live?: boolean } = {}
+  ): WebSocket | null => {
     try {
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const host = API_BASE ? new URL(API_BASE).host : window.location.host;
+      const params = new URLSearchParams();
       const token = getApiToken();
-      const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+      if (token) params.set('token', token);
+      // The backend routes live Office.js tool calls only to live panes of the matching host app.
+      if (opts.hostApp) params.set('host', opts.hostApp);
+      if (opts.live) params.set('live', '1');
+      const qs = params.toString() ? `?${params.toString()}` : '';
       const ws = new WebSocket(`${proto}//${host}/ws/session/${encodeURIComponent(sessionId)}${qs}`);
       ws.onmessage = (msg) => {
         try {

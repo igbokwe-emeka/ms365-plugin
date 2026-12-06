@@ -43,11 +43,34 @@ function parseExcelInputValue(rawValue: unknown, newValue: unknown): string | nu
   return str;
 }
 
-function persistBackupToDocumentSettings(actionId: string, backups: CellBackup[]): void {
+// Document settings hold ~2 MB per file; keep undo snapshots well below that.
+const MAX_PERSISTED_BACKUP_BYTES = 256 * 1024;
+const SINGLE_CELL_RE = /^\$?[A-Za-z]{1,3}\$?\d+$/;
+
+function excelApiSupported(version: string): boolean {
+  try {
+    return Boolean(Office?.context?.requirements?.isSetSupported?.('ExcelApi', version));
+  } catch {
+    return false;
+  }
+}
+
+/** Inline list rules ("A,B,C") can be checked client-side; range-sourced lists ("=Lists!A1:A5") cannot. */
+function violatesInlineListValidation(dv: any, value: unknown): boolean {
+  if (String(dv?.type || '').toLowerCase() !== 'list') return false;
+  const source = String(dv?.rule?.list?.source ?? '');
+  if (!source || source.startsWith('=')) return false;
+  const allowed = source.split(',').map((s) => s.trim().toLowerCase());
+  return !allowed.includes(String(value ?? '').trim().toLowerCase());
+}
+
+/** Returns true when the backup was saved into the document (survives reload); false = session-only. */
+function persistBackupToDocumentSettings(actionId: string, backups: CellBackup[]): boolean {
   ACTION_BACKUPS.set(actionId, backups);
   try {
+    if (JSON.stringify(backups).length > MAX_PERSISTED_BACKUP_BYTES) return false;
     const settings = Office?.context?.document?.settings;
-    if (!settings?.get || !settings?.set) return;
+    if (!settings?.get || !settings?.set) return false;
     const raw = settings.get(SETTINGS_BACKUP_KEY);
     const store: Record<string, CellBackup[]> = raw && typeof raw === 'object' ? { ...raw } : {};
     store[actionId] = backups;
@@ -59,8 +82,10 @@ function persistBackupToDocumentSettings(actionId: string, backups: CellBackup[]
     }
     settings.set(SETTINGS_BACKUP_KEY, store);
     settings.saveAsync?.(() => {});
+    return true;
   } catch {
     // In-memory backup remains available
+    return false;
   }
 }
 
@@ -300,6 +325,9 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
       const backups: CellBackup[] = [];
       let written = 0;
       let blockedLocked = 0;
+      let blockedValidation = 0;
+      let blockedAddress = 0;
+      const checkValidation = excelApiSupported('1.8');
 
       // Group edits by sheet to batch Office.js load/sync round trips
       const editsBySheet = new Map<string, typeof edits>();
@@ -330,18 +358,32 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
           const sheetProtected = Boolean(ws.protection?.protected);
 
           for (let start = 0; start < sheetEdits.length; start += BULK_CHUNK_SIZE) {
-            const chunk = sheetEdits.slice(start, start + BULK_CHUNK_SIZE);
+            const rawChunk = sheetEdits.slice(start, start + BULK_CHUNK_SIZE);
+            // Edits write one value per cell; a range address ("A1:B2") would throw on assignment.
+            const chunk = rawChunk.filter((edit) => SINGLE_CELL_RE.test(String(edit.addr || '').trim()));
+            blockedAddress += rawChunk.length - chunk.length;
             const loaded = chunk.map((edit) => {
               const rng = ws.getRange(edit.addr);
               rng.load('values,formulas,format/fill/color,format/protection/locked');
+              if (checkValidation) rng.dataValidation.load('type,rule');
               return { edit, rng };
             });
+            if (loaded.length === 0) continue;
             await context.sync();
 
             for (const { edit, rng } of loaded) {
               const cellLocked = Boolean(rng.format?.protection?.locked ?? true);
               if (sheetProtected && cellLocked) {
                 blockedLocked += 1;
+                continue;
+              }
+              const isValueWrite = !(edit.formula && String(edit.formula).startsWith('='));
+              if (
+                checkValidation &&
+                isValueWrite &&
+                violatesInlineListValidation(rng.dataValidation, parseExcelInputValue(edit.rawValue, edit.newValue))
+              ) {
+                blockedValidation += 1;
                 continue;
               }
 
@@ -386,12 +428,16 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
         }
       }
 
-      persistBackupToDocumentSettings(action.id, backups);
-      const blockMsg =
-        blockedLocked > 0
-          ? ` Hard-blocked ${blockedLocked} locked cell(s) to respect sheet protection.`
-          : '';
-      return `Updated ${written} cell(s) in Excel with live formulas & protection respected.${blockMsg}`;
+      const persisted = persistBackupToDocumentSettings(action.id, backups);
+      const notes: string[] = [];
+      if (blockedLocked > 0) notes.push(`Hard-blocked ${blockedLocked} locked cell(s) to respect sheet protection.`);
+      if (blockedValidation > 0) notes.push(`Skipped ${blockedValidation} value(s) not allowed by the cell's dropdown list.`);
+      if (blockedAddress > 0) notes.push(`Skipped ${blockedAddress} edit(s) with a range address (single cells only).`);
+      if (backups.length > 0 && !persisted) notes.push('Undo is available until this pane is closed (snapshot too large to store in the file).');
+      if (written === 0 && edits.length > 0 && blockedLocked + blockedValidation + blockedAddress > 0) {
+        throw new Error(`No cells were changed. ${notes.join(' ')}`);
+      }
+      return `Updated ${written} cell(s) in Excel with live formulas & protection respected.${notes.length ? ' ' + notes.join(' ') : ''}`;
     }
 
     if (action.action_type === 'excel_audit_formulas') {

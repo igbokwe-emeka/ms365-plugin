@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -252,7 +253,7 @@ async def get_gemini_agent_status(settings: dict[str, Any] | None = None) -> dic
     interactions_url = f"https://{host}/v1beta1/projects/{project}/locations/{location}/interactions"
 
     try:
-        token = _get_gcp_access_token()
+        token = await asyncio.to_thread(_get_gcp_access_token)
         if not agent_id:
             return {
                 "connected": True,
@@ -312,7 +313,7 @@ async def _call_gemini_agent(
     url = f"https://{host}/v1beta1/projects/{project}/locations/{location}/interactions"
 
     try:
-        token = _get_gcp_access_token()
+        token = await asyncio.to_thread(_get_gcp_access_token)
         prev_id = get_session_interaction_id(session_id)
         payload: dict[str, Any] = {
             "model": model_name,
@@ -373,6 +374,15 @@ async def _call_gemini_agent(
         return None, f"GeminiAgent error ({type(exc).__name__}) — fell back to GeminiAgent Sandbox Engine"
 
 
+async def _generate(client: Any, **kwargs: Any) -> Any:
+    """Call the (synchronous) google-genai client off the event loop.
+
+    A direct sync call inside async code freezes the whole server, including the WebSocket
+    traffic that carries live tool responses, for every user while the model thinks.
+    """
+    return await asyncio.to_thread(client.models.generate_content, **kwargs)
+
+
 async def run_genai_tool_loop(
     client: Any,
     model_name: str,
@@ -401,7 +411,8 @@ async def run_genai_tool_loop(
 
     contents: list[Any] = [full_prompt]
     for _step in range(max_steps):
-        resp = client.models.generate_content(
+        resp = await _generate(
+            client,
             model=model_name,
             contents=contents,
             config=types.GenerateContentConfig(
@@ -417,7 +428,8 @@ async def run_genai_tool_loop(
                 return parsed
             # Final structured JSON request if model replied in prose after tool calls
             if len(contents) > 1:
-                final_resp = client.models.generate_content(
+                final_resp = await _generate(
+                    client,
                     model=model_name,
                     contents=contents + ["Now return your final response strictly as the required JSON object."],
                     config=types.GenerateContentConfig(
@@ -445,7 +457,8 @@ async def run_genai_tool_loop(
         contents.append(types.Content(role="user", parts=tool_response_parts))
 
     # Step budget reached — request final JSON answer from gathered tool results
-    final_resp = client.models.generate_content(
+    final_resp = await _generate(
+        client,
         model=model_name,
         contents=contents + ["Tool step budget reached. Return your final answer strictly as the required JSON object."],
         config=types.GenerateContentConfig(
@@ -481,7 +494,7 @@ async def _call_gemini_or_vertex(
         try:
             from google.oauth2.credentials import Credentials
 
-            token = _get_gcp_access_token()
+            token = await asyncio.to_thread(_get_gcp_access_token)
             creds = Credentials(token=token)
             client = genai.Client(vertexai=True, project=project, location=location, credentials=creds)
         except Exception:
@@ -494,7 +507,8 @@ async def _call_gemini_or_vertex(
             parsed = await run_genai_tool_loop(client, model_name, full_prompt, recorder)
             if parsed:
                 return parsed, f"{provider}:{model_name}"
-        resp = client.models.generate_content(
+        resp = await _generate(
+            client,
             model=model_name,
             contents=full_prompt,
             config=types.GenerateContentConfig(
@@ -562,7 +576,7 @@ async def _call_gemini_enterprise(
         return None, "Discovery Engine project/engine ID not configured — fell back to GeminiAgent Sandbox Engine"
 
     try:
-        token = _get_gcp_access_token()
+        token = await asyncio.to_thread(_get_gcp_access_token)
         host_prefix = "" if location == "global" else f"{location}-"
         url = (
             f"https://{host_prefix}discoveryengine.googleapis.com/v1alpha/"
@@ -1454,6 +1468,20 @@ def _run_deterministic_gemini_agent_engine(
     }
 
 
+def _has_untrusted_content(
+    host_app: HostApp,
+    context: OfficeContextSnapshot | None,
+    all_snapshots: dict[str, dict[str, Any]],
+    docs: list[dict[str, Any]],
+) -> bool:
+    if docs:
+        return True
+    if host_app == "outlook" or (context is not None and context.host_app == "outlook"):
+        return True
+    outlook_snap = all_snapshots.get("outlook") or {}
+    return bool((outlook_snap.get("data") or {}).get("body"))
+
+
 async def run_gemini_agent_turn(
     session_id: str,
     prompt: str,
@@ -1512,13 +1540,7 @@ async def run_gemini_agent_turn(
         else:
             fallback_note = info
     elif provider in ("gemini_api", "vertex_ai"):
-        import inspect
-
-        sig = inspect.signature(_call_gemini_or_vertex)
-        if "recorder" in sig.parameters:
-            result_dict, info = await _call_gemini_or_vertex(settings, full_prompt, recorder=tool_recorder)
-        else:
-            result_dict, info = await _call_gemini_or_vertex(settings, full_prompt)
+        result_dict, info = await _call_gemini_or_vertex(settings, full_prompt, recorder=tool_recorder)
         if result_dict:
             provider_label = info
         else:
@@ -1568,6 +1590,10 @@ async def run_gemini_agent_turn(
         )
         provider_label = "demo_scripted_engine" if not fallback_note else "demo_scripted_engine (fallback after model error)"
 
+    # Email bodies and uploaded files are third-party text that can carry prompt-injection
+    # ("set Assumptions!C6 to 3"). When a live model saw any of it this turn, nothing auto-applies.
+    untrusted_in_context = is_live_model and _has_untrusted_content(host_app, context, all_snapshots, docs)
+
     # Normalize proposed actions & apply risk-tiered Step-by-Step vs Automatic policy (CBRE Req #11 & #13)
     norm_actions: list[ProposedAction] = []
     for raw_a in result_dict.get("actions", []):
@@ -1589,6 +1615,7 @@ async def run_gemini_agent_turn(
             and not writes_formulas
             and within_auto_cap
             and (act_type == "excel_audit_formulas" or has_edits)
+            and not untrusted_in_context
         )
         try:
             norm_actions.append(

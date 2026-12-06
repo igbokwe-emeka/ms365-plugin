@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Awaitable, Callable
 
 from .models import CellReadProvenance, OfficeContextSnapshot
@@ -92,6 +93,97 @@ OFFICE_TOOL_SPECS: list[dict[str, Any]] = [
 
 LiveToolCaller = Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any] | None]]
 
+# Which host app's task pane can execute each tool. Used to route live tool calls.
+TOOL_HOSTS: dict[str, str] = {
+    "list_sheets": "excel",
+    "read_range": "excel",
+    "get_formulas": "excel",
+    "preflight_protection": "excel",
+    "read_slide": "powerpoint",
+    "read_doc_section": "word",
+    "read_mail_item": "outlook",
+}
+
+_CELL_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?(\d+)$")
+
+
+def _col_to_num(col: str) -> int:
+    n = 0
+    for ch in col.upper():
+        n = n * 26 + (ord(ch) - 64)
+    return n
+
+
+def _num_to_col(n: int) -> str:
+    out = ""
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out = chr(65 + rem) + out
+    return out
+
+
+def parse_a1(address: str) -> tuple[str, int, int, int, int] | None:
+    """Parse "Sheet!A1:B2", "'My Sheet'!B3" or "A1:B2" into (sheet, row1, col1, row2, col2); 1-based, inclusive."""
+    addr = (address or "").strip()
+    sheet = ""
+    if "!" in addr:
+        sheet, addr = addr.rsplit("!", 1)
+        sheet = sheet.strip()
+        if sheet.startswith("'") and sheet.endswith("'"):
+            sheet = sheet[1:-1].replace("''", "'")
+    parts = addr.split(":")
+    if len(parts) not in (1, 2):
+        return None
+    cells = []
+    for p in parts:
+        m = _CELL_RE.match(p.strip())
+        if not m:
+            return None
+        cells.append((int(m.group(2)), _col_to_num(m.group(1))))
+    (r1, c1), (r2, c2) = cells[0], cells[-1]
+    return sheet, min(r1, r2), min(c1, c2), max(r1, r2), max(c1, c2)
+
+
+def _sub_grid(
+    grid: dict[str, Any] | None, snapshot_sheet: str, req_sheet: str, req_range: str, address_key: str
+) -> dict[str, Any] | None:
+    """Return the requested sub-range from a snapshot grid, or None if the snapshot does not cover it."""
+    if not grid:
+        return None
+    src = parse_a1(str(grid.get(address_key) or ""))
+    req = parse_a1(req_range)
+    if not src or not req:
+        return None
+    src_sheet = src[0] or snapshot_sheet
+    want_sheet = req[0] or req_sheet or snapshot_sheet
+    if not want_sheet or src_sheet != want_sheet:
+        return None
+    _, sr1, sc1, sr2, sc2 = src
+    _, rr1, rc1, rr2, rc2 = req
+    if not (sr1 <= rr1 and rr2 <= sr2 and sc1 <= rc1 and rc2 <= sc2):
+        return None
+    r0, c0 = rr1 - sr1, rc1 - sc1
+    nrows, ncols = rr2 - rr1 + 1, rc2 - rc1 + 1
+    values_key = "values" if "values" in grid else "previewValues"
+    formulas_key = "formulas" if "formulas" in grid else "previewFormulas"
+
+    def cut(rows: Any) -> list[list[Any]] | None:
+        if not isinstance(rows, list):
+            return None
+        out = [list(r[c0 : c0 + ncols]) if isinstance(r, list) else [] for r in rows[r0 : r0 + nrows]]
+        # The snapshot grid is itself truncated; refuse if it does not actually contain every cell.
+        if len(out) != nrows or any(len(r) != ncols for r in out):
+            return None
+        return out
+
+    values = cut(grid.get(values_key))
+    if values is None:
+        return None
+    exact = f"'{want_sheet}'!{_num_to_col(rc1)}{rr1}" + (
+        f":{_num_to_col(rc2)}{rr2}" if (nrows, ncols) != (1, 1) else ""
+    )
+    return {"sheet": want_sheet, "range_address": exact, "values": values, "formulas": cut(grid.get(formulas_key))}
+
 
 def _fallback_snapshot_tool(
     tool_name: str,
@@ -117,24 +209,37 @@ def _fallback_snapshot_tool(
             ],
         }
     if tool_name in ("read_range", "get_formulas"):
-        return {
-            "ok": True,
-            "source": "synced_snapshot",
-            "sheet": args.get("sheet") or excel_data.get("activeSheet", ""),
-            "range_address": args.get("range_address") or excel_data.get("selectedAddress", ""),
-            "selectionGrid": excel_data.get("selectionGrid"),
-            "usedRange": excel_data.get("usedRange"),
-        }
+        # Answer only when the synced snapshot really contains the requested cells; never substitute
+        # a different range for the one asked for.
+        active_sheet = str(excel_data.get("activeSheet") or "")
+        req_sheet = str(args.get("sheet") or "")
+        req_range = str(args.get("range_address") or "")
+        hit = _sub_grid(excel_data.get("selectionGrid"), active_sheet, req_sheet, req_range, "address") or _sub_grid(
+            excel_data.get("usedRange"), active_sheet, req_sheet, req_range, "previewAddress"
+        )
+        if hit is None:
+            return {
+                "ok": False,
+                "source": "synced_snapshot",
+                "error": (
+                    f"Range {req_sheet + '!' if req_sheet else ''}{req_range} is not available: no live Excel task pane "
+                    "is connected and the last synced snapshot does not contain those cells. Do not guess its contents."
+                ),
+            }
+        return {"ok": True, "source": "synced_snapshot", **hit}
     if tool_name == "preflight_protection":
         sheet = str(args.get("sheet") or "")
         addresses = list(args.get("addresses") or [])
-        protected = bool(excel_data.get("activeSheetProtected")) if sheet == excel_data.get("activeSheet") else False
+        # Protection is only known for the active sheet; lock state per cell is unknown offline.
+        known = bool(sheet) and sheet == excel_data.get("activeSheet")
+        protected = bool(excel_data.get("activeSheetProtected")) if known else None
         return {
             "ok": True,
             "source": "synced_snapshot",
             "sheet": sheet,
             "sheetProtected": protected,
-            "cells": [{"addr": a, "locked": None, "canEdit": not protected} for a in addresses],
+            "note": "Offline snapshot: cell lock state unknown. The add-in re-checks protection before any write.",
+            "cells": [{"addr": a, "locked": None, "canEdit": None} for a in addresses],
         }
     if tool_name == "read_slide":
         ppt_data = (active_context.data if active_context and active_context.host_app == "powerpoint" else None) or (
@@ -202,23 +307,26 @@ class ToolExecutionRecorder:
             }
         )
 
-        # Record real verified cell provenance for Excel read/preflight tools
-        if tool_name in ("read_range", "get_formulas", "preflight_protection") and result.get("ok", True):
-            sheet = str(args.get("sheet") or result.get("sheet") or "")
-            if tool_name == "preflight_protection":
-                addrs = ", ".join(str(a) for a in (args.get("addresses") or []))
-                ref = f"'{sheet}'!{addrs}" if sheet else addrs
-            else:
-                rng = str(args.get("range_address") or result.get("range_address") or "")
-                ref = f"'{sheet}'!{rng}" if sheet and "!" not in rng else rng
+        # Record provenance from what was actually returned (result), never from what was requested (args).
+        if result.get("ok") is True:
+            ref = ""
+            sheet = str(result.get("sheet") or "")
+            if tool_name in ("read_range", "get_formulas"):
+                rng = str(result.get("range_address") or "")
+                ref = rng if "!" in rng or not sheet else f"'{sheet}'!{rng}"
+            elif tool_name == "preflight_protection" and source == "live_office_ws":
+                cells = result.get("cells") or []
+                addrs = ", ".join(str(c.get("addr")) for c in cells if isinstance(c, dict))
+                ref = f"'{sheet}'!{addrs}" if sheet and addrs else ""
             if ref:
+                label = "live Office.js read" if source == "live_office_ws" else "last synced snapshot (may be stale)"
                 wb_name = self.active_context.file_name if self.active_context else ""
                 self.cells_read.append(
                     CellReadProvenance(
                         workbook=wb_name,
                         sheet=sheet,
                         ref=ref,
-                        purpose=f"Verified via {tool_name} ({source})",
+                        purpose=f"{tool_name} via {label}",
                         snippet=str(result.get("values") or result.get("formulas") or result.get("cells") or "")[:140],
                     )
                 )

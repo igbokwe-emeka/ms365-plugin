@@ -225,7 +225,7 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
             }
           });
       }
-    });
+    }, { hostApp: bridge.hostApp, live: bridge.mode === 'office_live' });
 
     if (ws) {
       ws.onopen = () => active && setWsConnected(true);
@@ -236,7 +236,7 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
       active = false;
       ws?.close();
     };
-  }, [sessionId]);
+  }, [sessionId, bridge.hostApp, bridge.mode]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -301,10 +301,27 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
   };
 
   const handleApplyAction = async (action: any, selectedEditIndices?: number[]) => {
-    if (action.app !== bridge.hostApp && onSwitchAppRequest) {
+    if (action.app !== bridge.hostApp) {
+      if (bridge.mode === 'office_live' || !onSwitchAppRequest) {
+        // A live pane can only run its own host's Office.js API. Running a Word action through the
+        // Excel adapter would "succeed" without doing anything and mark the action applied.
+        showToast(
+          `This is a ${String(action.app).toUpperCase()} action. Open the GeminiAgent pane in ${String(
+            action.app
+          ).toUpperCase()} to apply it.`
+        );
+        return;
+      }
       onSwitchAppRequest(action.app);
     }
-    const feedback = await bridge.applyAction(action, selectedEditIndices);
+    let feedback: string;
+    try {
+      feedback = await bridge.applyAction(action, selectedEditIndices);
+    } catch (err: any) {
+      // Leave the action pending so the user can retry; adapters throw on purpose when nothing was applied.
+      showToast(`Could not apply "${action.title}": ${err?.message || String(err)}`);
+      return;
+    }
     const res = await geminiAgentApi.updateActionStatus(sessionId, action.id, 'applied', {
       selectedEditIndices: selectedEditIndices || null,
       executionMode,

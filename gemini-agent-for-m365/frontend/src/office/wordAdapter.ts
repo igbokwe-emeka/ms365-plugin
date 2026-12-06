@@ -1,9 +1,65 @@
 import type { OfficeContextSnapshot, ProposedAction } from '../types/geminiAgent';
 
 declare const Word: any;
+declare const Office: any;
 
 const MAX_BODY_CHARS = 4500;
 const MAX_COMMENTS = 20;
+// Word's body.search() rejects strings longer than 255 characters.
+const MAX_SEARCH_CHARS = 250;
+
+/** Change tracking and comments both need WordApi 1.4. Check the requirement set; never read an unloaded property. */
+function wordApi14Supported(): boolean {
+  try {
+    return Boolean(Office?.context?.requirements?.isSetSupported?.('WordApi', '1.4'));
+  } catch {
+    return false;
+  }
+}
+
+function normalizeText(s: string): string {
+  return s.replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+/**
+ * Find the range holding the full target text. Targets longer than the search limit are matched by
+ * searching their head and tail, expanding head→tail, and checking that the expanded text equals the
+ * whole target, so a long passage is never half-replaced.
+ */
+async function findFullTextRange(context: any, body: any, target: string): Promise<any | null> {
+  if (target.length <= MAX_SEARCH_CHARS) {
+    const results = body.search(target, { matchCase: false });
+    results.load('items');
+    await context.sync();
+    return results.items[0] || null;
+  }
+
+  const heads = body.search(target.slice(0, MAX_SEARCH_CHARS), { matchCase: false });
+  const tails = body.search(target.slice(-MAX_SEARCH_CHARS), { matchCase: false });
+  heads.load('items');
+  tails.load('items');
+  await context.sync();
+
+  const pairs: Array<{ head: any; tail: any; rel: any }> = [];
+  for (const head of heads.items.slice(0, 5)) {
+    for (const tail of tails.items.slice(0, 5)) {
+      pairs.push({ head, tail, rel: head.compareLocationWith(tail) });
+    }
+  }
+  await context.sync();
+
+  const ordered = pairs.filter((p) => ['Before', 'AdjacentBefore', 'OverlapsBefore'].includes(String(p.rel.value)));
+  const candidates = ordered.map((p) => {
+    const span = p.head.expandTo(p.tail);
+    span.load('text');
+    return span;
+  });
+  if (candidates.length === 0) return null;
+  await context.sync();
+
+  const want = normalizeText(target);
+  return candidates.find((span) => normalizeText(String(span.text || '')) === want) || null;
+}
 
 export async function readWordContext(): Promise<OfficeContextSnapshot> {
   return Word.run(async (context: any) => {
@@ -12,12 +68,12 @@ export async function readWordContext(): Promise<OfficeContextSnapshot> {
     body.load('text');
     selection.load('text');
 
+    // getComments() fails at sync time (not call time) on hosts without WordApi 1.4, which would
+    // take the whole context read down with it, so gate on the requirement set instead of try/catch.
     let comments: any = null;
-    try {
+    if (wordApi14Supported()) {
       comments = body.getComments();
       comments.load('items/id,items/content,items/authorName');
-    } catch {
-      comments = null;
     }
     await context.sync();
 
@@ -49,7 +105,7 @@ export async function readWordContext(): Promise<OfficeContextSnapshot> {
 export async function applyWordAction(action: ProposedAction): Promise<string> {
   return Word.run(async (context: any) => {
     const doc = context.document;
-    const supportsTracking = Boolean(Word.ChangeTrackingMode && doc.changeTrackingMode !== undefined);
+    const supportsTracking = Boolean(Word.ChangeTrackingMode) && wordApi14Supported();
     let prevTrackingMode: any = null;
 
     if (supportsTracking) {
@@ -74,11 +130,9 @@ export async function applyWordAction(action: ProposedAction): Promise<string> {
         for (const edit of edits) {
           const target = String(edit.deletedText || '').trim();
           if (target) {
-            const results = doc.body.search(target.slice(0, 220), { matchCase: false });
-            results.load('items');
-            await context.sync();
-            if (results.items.length > 0) {
-              results.items[0].insertText(edit.insertedText, Word.InsertLocation.replace);
+            const match = await findFullTextRange(context, doc.body, target);
+            if (match) {
+              match.insertText(edit.insertedText, Word.InsertLocation.replace);
               applied += 1;
             } else {
               // Fail visibly rather than silently appending to the end of the document
@@ -108,6 +162,9 @@ export async function applyWordAction(action: ProposedAction): Promise<string> {
       }
 
       if (action.action_type === 'word_comment_reply') {
+        if (!wordApi14Supported()) {
+          throw new Error('Comment replies need Word API 1.4 (Microsoft 365 / Word 2021+). No replies posted.');
+        }
         const replies = (action.payload?.replies || []) as Array<{
           commentId?: string;
           targetCommentText?: string;

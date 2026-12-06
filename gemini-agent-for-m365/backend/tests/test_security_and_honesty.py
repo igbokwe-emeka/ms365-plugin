@@ -54,7 +54,7 @@ def test_unconfigured_provider_returns_explicit_error_not_scripted_answer(no_dem
 
 
 def test_model_failure_is_reported_not_replaced(no_demo: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    async def failing_call(settings: dict[str, Any], prompt: str) -> tuple[None, str]:
+    async def failing_call(settings: dict[str, Any], prompt: str, recorder: Any = None) -> tuple[None, str]:
         return None, "gemini_api error (TimeoutError)"
 
     monkeypatch.setattr(engine, "_call_gemini_or_vertex", failing_call)
@@ -72,7 +72,7 @@ def test_model_failure_is_reported_not_replaced(no_demo: None, monkeypatch: pyte
 def test_live_model_qa_is_downgraded_and_citations_are_not_copied_into_cells_read(
     no_demo: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def model_call(settings: dict[str, Any], prompt: str) -> tuple[dict[str, Any], str]:
+    async def model_call(settings: dict[str, Any], prompt: str, recorder: Any = None) -> tuple[dict[str, Any], str]:
         return (
             {
                 "content": "Answer",

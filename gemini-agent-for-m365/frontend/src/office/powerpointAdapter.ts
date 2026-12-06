@@ -1,8 +1,46 @@
 import type { OfficeContextSnapshot, ProposedAction } from '../types/geminiAgent';
 
 declare const PowerPoint: any;
+declare const Office: any;
 
 const MAX_SLIDES_TO_READ = 15;
+// Only these shape types have a textFrame. Loading textFrame on a picture, chart, table or group
+// fails the whole batch at sync time, so filter by type first.
+const TEXT_SHAPE_TYPES = new Set(['geometricshape', 'textbox', 'placeholder']);
+
+function isTextShape(shape: any): boolean {
+  return TEXT_SHAPE_TYPES.has(String(shape?.type || '').toLowerCase());
+}
+
+function pptApiSupported(version: string): boolean {
+  try {
+    return Boolean(Office?.context?.requirements?.isSetSupported?.('PowerPointApi', version));
+  } catch {
+    return false;
+  }
+}
+
+/** Locate title/body placeholders by placeholder type (locale-independent), falling back to shape names. */
+async function findPlaceholders(context: any, shapes: any): Promise<{ title: any | null; body: any | null }> {
+  const items: any[] = shapes.items || [];
+  if (pptApiSupported('1.8')) {
+    const placeholders = items.filter((sh) => String(sh.type || '').toLowerCase() === 'placeholder');
+    for (const sh of placeholders) sh.placeholderFormat.load('type');
+    if (placeholders.length > 0) await context.sync();
+    const typeOf = (sh: any) => String(sh.placeholderFormat?.type || '').toLowerCase();
+    const title = placeholders.find((sh) => ['title', 'centertitle', 'verticaltitle'].includes(typeOf(sh))) || null;
+    const body =
+      placeholders.find((sh) => ['body', 'content', 'verticalbody', 'object'].includes(typeOf(sh))) ||
+      placeholders.find((sh) => typeOf(sh) === 'subtitle') ||
+      null;
+    if (title || body) return { title, body };
+  }
+  const textItems = items.filter(isTextShape);
+  const title = textItems.find((sh) => /title|headline/i.test(String(sh.name || ''))) || null;
+  const body =
+    textItems.find((sh) => sh !== title && /content|body|text|placeholder|subtitle/i.test(String(sh.name || ''))) || null;
+  return { title, body };
+}
 
 export async function readPowerPointContext(): Promise<OfficeContextSnapshot> {
   return PowerPoint.run(async (context: any) => {
@@ -20,12 +58,9 @@ export async function readPowerPointContext(): Promise<OfficeContextSnapshot> {
     const textLoads: Array<{ slideIdx: number; shape: any }> = [];
     for (let i = 0; i < toInspect.length; i++) {
       for (const sh of toInspect[i].shapes.items || []) {
-        try {
-          sh.textFrame.textRange.load('text');
-          textLoads.push({ slideIdx: i, shape: sh });
-        } catch {
-          // Non-text shape
-        }
+        if (!isTextShape(sh)) continue;
+        sh.textFrame.textRange.load('text');
+        textLoads.push({ slideIdx: i, shape: sh });
       }
     }
     if (textLoads.length > 0) {
@@ -113,12 +148,12 @@ export async function applyPowerPointAction(action: ProposedAction): Promise<str
     await context.sync();
 
     const titleText = [slideSpec.eyebrow, slideSpec.headline, slideSpec.subtitle].filter(Boolean).join('\n');
-    const bulletsText = (slideSpec.bullets || []).map((b: string) => `• ${b}`).join('\n');
+    const bullets: string[] = (slideSpec.bullets || []).map((b: string) => String(b).replace(/^\s*[•\-–]\s*/, ''));
+    // Placeholders apply the layout's own bullet style; only free text boxes need a literal "•".
+    const placeholderBulletsText = bullets.join('\n');
+    const bulletsText = bullets.map((b) => `• ${b}`).join('\n');
 
-    const titleShape = (shapes.items || []).find((sh: any) => /title|headline/i.test(String(sh.name || '')));
-    const bodyShape = (shapes.items || []).find(
-      (sh: any) => sh !== titleShape && /content|body|text|placeholder|subtitle/i.test(String(sh.name || ''))
-    );
+    const { title: titleShape, body: bodyShape } = await findPlaceholders(context, shapes);
 
     if (titleShape && titleText) {
       try {
@@ -137,7 +172,7 @@ export async function applyPowerPointAction(action: ProposedAction): Promise<str
     if (bulletsText) {
       if (bodyShape) {
         try {
-          bodyShape.textFrame.textRange.text = bulletsText;
+          bodyShape.textFrame.textRange.text = placeholderBulletsText;
         } catch {
           const bodyBox = shapes.addTextBox(bulletsText, { left: 42, top: 130, width: 636, height: 180 });
           bodyBox.textFrame.textRange.font.size = 13;

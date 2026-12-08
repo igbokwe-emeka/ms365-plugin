@@ -18,6 +18,7 @@
 
   <AppDomains>
     <AppDomain>https://localhost:3000</AppDomain>
+    <AppDomain>https://accounts.google.com</AppDomain>
   </AppDomains>
 
   <Hosts>

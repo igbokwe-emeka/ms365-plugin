@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import { GeminiAgentSidebar } from './components/GeminiAgentSidebar';
+import { AuthGate } from './components/AuthGate';
 import { createLiveOfficeBridge, detectLiveOfficeHost, type OfficeHostBridge } from './office/bridge';
 import type { HostApp } from './types/geminiAgent';
 import './styles/gemini-agent.css';
@@ -100,6 +101,8 @@ const TaskPaneRoot: React.FC = () => {
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <TaskPaneRoot />
+    <AuthGate>
+      <TaskPaneRoot />
+    </AuthGate>
   </React.StrictMode>
 );

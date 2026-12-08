@@ -116,6 +116,8 @@ class ChatRequest(BaseModel):
     execution_mode: ExecutionMode = "step_by_step"
     context: OfficeContextSnapshot | None = None
     active_connectors: list[str] = Field(default_factory=list)
+    # IANA time zone of the user's device (e.g. "America/Chicago"), forwarded to Gemini Enterprise userMetadata.
+    time_zone: str | None = Field(default=None, max_length=64)
 
 
 class ChatResponse(BaseModel):
@@ -183,6 +185,7 @@ class ProviderSettings(BaseModel):
     gemini_agent_id: str = ""
     discovery_engine_id: str = ""
     discovery_location: str = "global"
+    gemini_enterprise_agent_id: str = ""
     zero_data_retention: bool = True
     require_human_approval: bool = True
     execution_mode: ExecutionMode = "step_by_step"

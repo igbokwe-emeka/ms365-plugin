@@ -14,7 +14,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
 from .config import CORS_ORIGINS, MANIFESTS_DIR, MAX_UPLOAD_BYTES
 from .connectors import list_connectors, toggle_connector
@@ -76,8 +76,20 @@ from .office_tools import TOOL_HOSTS
 from .security import Principal, auth_mode, get_principal, log_auth_mode, require_admin, resolve_principal
 from .telemetry import record_otel_event
 from .workspace_loader import load_full_bootstrap
+from .google_identity import (
+    GoogleAuthError,
+    build_authorize_url,
+    complete_sign_in,
+    dialog_result_page,
+    get_user_access_token,
+    google_oauth_config,
+    init_google_identity_tables,
+    purge_expired_google_sessions,
+    revoke_session,
+)
 
 init_db()
+init_google_identity_tables()
 log_auth_mode()
 RETENTION_PURGE_INTERVAL_SECONDS = 24 * 3600
 _logger = logging.getLogger("geminiagent.retention")
@@ -86,6 +98,7 @@ _logger = logging.getLogger("geminiagent.retention")
 def _run_retention_purge(trigger: str) -> dict[str, Any] | None:
     try:
         stats = purge_with_current_policy()
+        stats["expired_google_sessions"] = purge_expired_google_sessions()
     except Exception:
         _logger.exception("Retention purge (%s) failed", trigger)
         return None
@@ -304,8 +317,72 @@ def health() -> dict[str, Any]:
         "provider": s.get("provider", "local_sandbox"),
         "model": s.get("model", "gemini-2.5-pro"),
         "demo_mode": demo_mode_enabled(),
+        "auth_mode": auth_mode(),
         "timestamp": utc_now(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Google Identity sign-in (Office Dialog API → Google OAuth → app session token)
+# ---------------------------------------------------------------------------
+@app.get("/api/auth/config")
+def api_auth_config() -> dict[str, Any]:
+    """Public: tells the task pane whether it must show 'Sign in with Google' before anything else."""
+    mode = auth_mode()
+    return {"auth_mode": mode, "google_sign_in": mode == "google_oauth"}
+
+
+@app.get("/api/auth/google/start")
+def api_google_start() -> Any:
+    cfg = google_oauth_config()
+    if cfg is None:
+        return HTMLResponse(dialog_result_page({"authenticated": False, "error": "Google sign-in is not configured on the server."}), status_code=404)
+    return RedirectResponse(build_authorize_url(cfg), status_code=302)
+
+
+@app.get("/api/auth/google/callback")
+async def api_google_callback(code: str = "", state: str = "", error: str = "") -> HTMLResponse:
+    cfg = google_oauth_config()
+    headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+    if cfg is None:
+        return HTMLResponse(dialog_result_page({"authenticated": False, "error": "Google sign-in is not configured."}), status_code=404, headers=headers)
+    if error or not code or not state:
+        msg = "Sign-in was cancelled." if error == "access_denied" else f"Google did not return a sign-in code ({error or 'missing code'})."
+        return HTMLResponse(dialog_result_page({"authenticated": False, "error": msg}), status_code=400, headers=headers)
+    try:
+        session_token, email = await complete_sign_in(cfg, code, state)
+    except GoogleAuthError as exc:
+        return HTMLResponse(dialog_result_page({"authenticated": False, "error": str(exc)}), status_code=400, headers=headers)
+    add_audit_event(ADMIN_AUDIT_SESSION, "excel", "google_sign_in", f"User '{email}' signed in with Google", {"user_id": email})
+    return HTMLResponse(
+        dialog_result_page({"authenticated": True, "sessionToken": session_token, "email": email}),
+        headers=headers,
+    )
+
+
+@app.get("/api/auth/me")
+def api_auth_me(principal: Principal = Depends(get_principal)) -> dict[str, Any]:
+    return {"user_id": principal.user_id, "is_admin": principal.is_admin, "auth_mode": auth_mode()}
+
+
+@app.post("/api/auth/logout")
+async def api_auth_logout(principal: Principal = Depends(get_principal)) -> dict[str, Any]:
+    if principal.credential_ref:
+        await revoke_session(principal.credential_ref)
+        add_audit_event(ADMIN_AUDIT_SESSION, "excel", "google_sign_out", f"User '{principal.user_id}' signed out", {"user_id": principal.user_id})
+    return {"ok": True}
+
+
+def _user_token_provider(principal: Principal) -> Any:
+    """Async callable giving this user's Google access token (Google Identity mode), else None."""
+    ref = principal.credential_ref
+    if not ref:
+        return None
+
+    async def _provider() -> str:
+        return await get_user_access_token(ref)
+
+    return _provider
 
 
 @app.get("/api/gemini-agent/status")
@@ -483,6 +560,9 @@ async def api_chat(
         active_connectors=req.active_connectors,
         execution_mode=effective_mode,
         live_tool_caller=hub.call_client_tool,
+        user_id=principal.user_id,
+        user_access_token=_user_token_provider(principal),
+        time_zone=req.time_zone,
     )
     save_message(assistant_msg.model_dump())
     audit_meta = {
@@ -573,20 +653,42 @@ async def api_chat_stream(
                 execution_mode=effective_mode,
                 live_tool_caller=hub.call_client_tool,
                 on_progress=_on_progress,
+                user_id=principal.user_id,
+                user_access_token=_user_token_provider(principal),
+                time_zone=req.time_zone,
             )
         )
+        streamed_live = False
+
+        def _progress_sse(ev: dict[str, Any]) -> str:
+            nonlocal streamed_live
+            stage = ev.get("stage")
+            if stage == "delta":
+                streamed_live = True
+                return _sse("delta", {"text": ev.get("text", "")})
+            if stage == "status":
+                return _sse("status", {"stage": "thinking", "detail": ev.get("detail", "")})
+            return _sse("tool_call", ev)
+
         try:
             while not turn_task.done():
                 if await request.is_disconnected():
                     turn_task.cancel()
                     return
-                while not progress_queue.empty():
-                    ev = progress_queue.get_nowait()
-                    yield _sse("tool_call", ev)
-                yield _sse("status", {"stage": "thinking"})
-                await asyncio.sleep(0.2)
+                # Wake on the next progress event (streamed text arrives without polling delay) or the turn ending;
+                # send a heartbeat at most once a second while waiting.
+                getter = asyncio.ensure_future(progress_queue.get())
+                done, _ = await asyncio.wait({getter, turn_task}, timeout=1.0, return_when=asyncio.FIRST_COMPLETED)
+                if getter in done:
+                    yield _progress_sse(getter.result())
+                    while not progress_queue.empty():
+                        yield _progress_sse(progress_queue.get_nowait())
+                else:
+                    getter.cancel()
+                    if not done:
+                        yield _sse("status", {"stage": "thinking"})
             while not progress_queue.empty():
-                yield _sse("tool_call", progress_queue.get_nowait())
+                yield _progress_sse(progress_queue.get_nowait())
             assistant_msg, shared_metrics = await turn_task
         except asyncio.CancelledError:
             return
@@ -613,8 +715,8 @@ async def api_chat_stream(
         )
         record_otel_event("gemini_agent.chat_turn", {"session_id": session_id, "host_app": req.host_app, **audit_meta})
 
-        # Stream content in chunks for responsive rendering, then emit complete payload
-        text = assistant_msg.content or ""
+        # Providers that stream (Gemini Enterprise) already sent their text as it arrived; others are chunked here.
+        text = "" if streamed_live else (assistant_msg.content or "")
         chunk_size = 180
         for i in range(0, len(text), chunk_size):
             if await request.is_disconnected():

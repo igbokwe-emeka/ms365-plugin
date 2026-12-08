@@ -150,6 +150,8 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
   const abortRef = useRef<AbortController | null>(null);
   const [streamingText, setStreamingText] = useState('');
   const [activeToolStatus, setActiveToolStatus] = useState('');
+  // Whether the selected cells' values/formulas are sent with the prompt (the sheet summary is always sent).
+  const [includeSelection, setIncludeSelection] = useState(true);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -279,7 +281,20 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
     setSelectedSkill(null);
 
     try {
-      const ctx = await bridge.getContext();
+      const rawCtx = await bridge.getContext();
+      const ctx =
+        !includeSelection && rawCtx?.data
+          ? {
+              ...rawCtx,
+              // The Excel summary ends with "| Selected A1 (1x1) = value (formula)"; drop that part too.
+              summary: String(rawCtx.summary || '').split(' | Selected ')[0],
+              data: Object.fromEntries(
+                Object.entries(rawCtx.data).filter(
+                  ([k]) => !['selectionGrid', 'usedRange', 'selectedValue', 'selectedFormula'].includes(k)
+                )
+              ),
+            }
+          : rawCtx;
       const enabledConns = connectors.filter((c) => c.enabled).map((c) => c.id);
       const res = await geminiAgentApi.chatStream(
         sessionId,
@@ -293,7 +308,13 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
         },
         {
           onToolCall: (tool) => setActiveToolStatus(`Running live tool: ${tool}…`),
-          onDelta: (chunk) => setStreamingText((prev) => prev + chunk),
+          onStatus: (_stage, detail) => {
+            if (detail) setActiveToolStatus(detail);
+          },
+          onDelta: (chunk) => {
+            setActiveToolStatus('');
+            setStreamingText((prev) => prev + chunk);
+          },
         },
         controller.signal
       );
@@ -486,7 +507,7 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
       : settings.provider === 'vertex_ai'
       ? 'Vertex AI'
       : settings.provider === 'gemini_enterprise'
-      ? 'Discovery Engine'
+      ? 'Gemini Enterprise'
       : 'Gemini API';
 
   const quickPrompts = APP_QUICK_PROMPTS[bridge.hostApp] || [];
@@ -1034,6 +1055,19 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
               >
                 / Skills
               </button>
+              {bridge.hostApp === 'excel' && (
+                <label
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, color: 'var(--text-muted)' }}
+                  title="Send the selected cells' values and formulas with your question"
+                >
+                  <input
+                    type="checkbox"
+                    checked={includeSelection}
+                    onChange={(e) => setIncludeSelection(e.target.checked)}
+                  />
+                  Include selection
+                </label>
+              )}
             </div>
             {sending ? (
               <button

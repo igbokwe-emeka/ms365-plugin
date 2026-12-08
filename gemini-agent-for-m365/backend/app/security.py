@@ -1,7 +1,11 @@
 """Request authentication and authorisation.
 
-Four modes, chosen from the environment at request time:
+Five modes, chosen from the environment at request time:
 
+0. **Google Identity mode** (``GEMINI_AGENT_GOOGLE_CLIENT_ID`` and ``GEMINI_AGENT_GOOGLE_CLIENT_SECRET`` set):
+   users sign in with Google in an Office dialog (see ``google_identity.py``). Requests carry the opaque
+   app session token as ``Authorization: Bearer <token>``; the backend calls Gemini Enterprise with that
+   user's own Google access token. Admins are listed (by e-mail) in ``GEMINI_AGENT_ADMIN_USERS``.
 1. **Entra ID SSO mode** (``GEMINI_AGENT_ENTRA_TENANT_ID`` and ``GEMINI_AGENT_ENTRA_CLIENT_ID`` set):
    validates Microsoft Entra ID RS256 Bearer JWTs against the tenant JWKS endpoint
    (verifying signature, expiry, audience, and issuer). ``X-GeminiAgent-User`` is ignored.
@@ -44,6 +48,8 @@ _JWKS_LOCK = threading.Lock()
 class Principal:
     user_id: str
     is_admin: bool
+    # Google Identity mode only: hash of the app session token, used to fetch the user's Google access token.
+    credential_ref: str | None = None
 
 
 def _entra_config() -> tuple[str, str]:
@@ -73,7 +79,16 @@ def _admin_users() -> set[str]:
     return {u.strip() for u in raw.split(",") if u.strip()}
 
 
+def _google_configured() -> bool:
+    return bool(
+        os.environ.get("GEMINI_AGENT_GOOGLE_CLIENT_ID", "").strip()
+        and os.environ.get("GEMINI_AGENT_GOOGLE_CLIENT_SECRET", "").strip()
+    )
+
+
 def auth_mode() -> str:
+    if _google_configured():
+        return "google_oauth"
     tenant, client_id = _entra_config()
     if tenant and client_id:
         return "entra_sso"
@@ -197,6 +212,16 @@ def _extract_bearer(authorization: str | None, query_token: str | None) -> str:
 def resolve_principal(authorization: str | None, x_user: str | None, query_token: str | None = None) -> Principal:
     """Resolve the caller. Raises HTTPException(401) when SSO/token mode is on and no valid credential is given."""
     mode = auth_mode()
+    if mode == "google_oauth":
+        from .google_identity import lookup_session
+
+        token = _extract_bearer(authorization, query_token)
+        found = lookup_session(token) if token else None
+        if found is None:
+            raise HTTPException(status_code=401, detail="Sign in with Google to use GeminiAgent.")
+        token_hash, email = found
+        admins = {u.lower() for u in _admin_users()}
+        return Principal(user_id=email, is_admin=email in admins, credential_ref=token_hash)
     if mode == "entra_sso":
         token = _extract_bearer(authorization, query_token)
         if not token:
@@ -230,7 +255,13 @@ def require_admin(principal: Principal = Depends(get_principal)) -> Principal:
 
 def log_auth_mode() -> None:
     mode = auth_mode()
-    if mode == "entra_sso":
+    if mode == "google_oauth":
+        if _entra_config()[0] or _token_entries():
+            logger.warning("Auth: Google Identity is configured, so Entra ID / bearer-token settings are ignored.")
+        if not os.environ.get("GEMINI_AGENT_TOKEN_ENC_KEY", "").strip():
+            logger.error("Auth: Google Identity mode needs GEMINI_AGENT_TOKEN_ENC_KEY; sign-in will fail until it is set.")
+        logger.info("Auth: Google Identity mode (users sign in with Google; Gemini Enterprise is called as the user).")
+    elif mode == "entra_sso":
         tenant, client_id = _entra_config()
         logger.info("Auth: Microsoft Entra ID SSO mode (tenant=%s, client=%s).", tenant, client_id)
     elif mode == "local_single_user":

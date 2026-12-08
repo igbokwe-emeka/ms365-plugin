@@ -119,6 +119,14 @@ def init_db() -> None:
                 value_json TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS assist_sessions (
+                session_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                assist_session TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (session_id, user_id)
+            );
+
             CREATE TABLE IF NOT EXISTS audit_log (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
@@ -147,6 +155,26 @@ def get_session_interaction_id(session_id: str) -> str:
     with get_conn() as conn:
         row = conn.execute("SELECT last_interaction_id FROM sessions WHERE id = ?", (session_id,)).fetchone()
         return str(row["last_interaction_id"] or "") if row else ""
+
+
+def get_assist_session(session_id: str, user_id: str) -> str:
+    """Gemini Enterprise StreamAssist session name for this add-in session and Google user ('' if none)."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT assist_session FROM assist_sessions WHERE session_id = ? AND user_id = ?", (session_id, user_id)
+        ).fetchone()
+        return str(row["assist_session"]) if row else ""
+
+
+def set_assist_session(session_id: str, user_id: str, assist_session: str) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO assist_sessions (session_id, user_id, assist_session, updated_at) VALUES (?, ?, ?, ?)
+            ON CONFLICT(session_id, user_id) DO UPDATE SET assist_session = excluded.assist_session, updated_at = excluded.updated_at
+            """,
+            (session_id, user_id, assist_session, utc_now()),
+        )
 
 
 def set_session_interaction_id(session_id: str, interaction_id: str) -> None:
@@ -701,6 +729,7 @@ def clear_session_messages(session_id: str) -> int:
             "UPDATE sessions SET last_interaction_id = '', updated_at = ? WHERE id = ?",
             (now, session_id),
         )
+        conn.execute("DELETE FROM assist_sessions WHERE session_id = ?", (session_id,))
         return int(cur.rowcount or 0)
 
 

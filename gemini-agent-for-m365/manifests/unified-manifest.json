@@ -125,6 +125,7 @@
   "validDomains": [
     "localhost:3000",
     "localhost:5173",
-    "127.0.0.1:8787"
+    "127.0.0.1:8787",
+    "accounts.google.com"
   ]
 }

@@ -25,6 +25,8 @@ from .db import (
     utc_now,
 )
 from .excel_intelligence import audit_workbook_deep, inspect_vba_project
+from .gemini_enterprise import build_assist_query, call_stream_assist, table_insert_action
+from .security import auth_mode
 from .models import (
     CellReadProvenance,
     Citation,
@@ -247,6 +249,25 @@ def _get_gcp_access_token() -> str:
 async def get_gemini_agent_status(settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """Verify live connectivity to GeminiAgent AgentService & Interactions API in the configured GCP project."""
     cfg = settings or get_settings()
+    if cfg.get("provider") == "gemini_enterprise":
+        from .gemini_enterprise import AssistConfigError, assist_endpoint
+
+        try:
+            url, project, location, engine_id = assist_endpoint(cfg)
+        except AssistConfigError as exc:
+            return {"connected": False, "provider": "gemini_enterprise", "error": str(exc)}
+        # A live check would need the caller's own Google token; report the resolved configuration instead.
+        return {
+            "connected": True,
+            "provider": "gemini_enterprise",
+            "project": project,
+            "location": location,
+            "engine_id": engine_id,
+            "agent_id": cfg.get("gemini_enterprise_agent_id", ""),
+            "display_name": "Gemini Enterprise",
+            "stream_assist_endpoint": url,
+            "auth_mode": auth_mode(),
+        }
     project = (cfg.get("gcp_project") or "").strip()
     location = (cfg.get("gcp_location") or "global").strip()
     agent_id = (cfg.get("gemini_agent_id") or "").strip()
@@ -704,86 +725,55 @@ async def _call_gemini_or_vertex(
         return None, f"{provider} error ({type(exc).__name__}) — fell back to GeminiAgent Sandbox Engine"
 
 
-def _extract_stream_assist_text(chunks: Any) -> tuple[str, str]:
-    """Parse Discovery Engine v1alpha :streamAssist responses across replies[].groundedContent and diagnosticInfo.plannerSteps."""
-    items = chunks if isinstance(chunks, list) else [chunks]
-    reply_parts: list[str] = []
-    plan_parts: list[str] = []
-    model_used = ""
-
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        mi = item.get("modelInfo") or {}
-        if mi.get("model"):
-            model_used = str(mi["model"])
-
-        ans = item.get("answer") or {}
-        for rep in ans.get("replies", []):
-            gc = rep.get("groundedContent") or {}
-            content = gc.get("content") or {}
-            if content.get("thought"):
-                continue
-            direct_t = content.get("text")
-            if direct_t:
-                reply_parts.append(str(direct_t))
-            for part in content.get("parts", []):
-                if isinstance(part, dict) and not part.get("thought") and part.get("text"):
-                    reply_parts.append(str(part["text"]))
-
-        diag = ans.get("diagnosticInfo") or {}
-        for step in diag.get("plannerSteps", []):
-            ps = step.get("planStep") or {}
-            if ps.get("role") == "MODEL":
-                for part in ps.get("parts", []):
-                    if isinstance(part, dict) and not part.get("thought") and part.get("text"):
-                        plan_parts.append(str(part["text"]))
-
-    joined = "".join(reply_parts).strip() or "".join(plan_parts).strip()
-    return joined, model_used
+async def _adc_access_token() -> str:
+    return await asyncio.to_thread(_get_gcp_access_token)
 
 
 async def _call_gemini_enterprise(
     settings: dict[str, Any],
-    full_prompt: str,
+    *,
+    session_id: str,
+    user_id: str,
+    prompt: str,
+    host_app: HostApp,
+    context: OfficeContextSnapshot | None,
+    skill: SkillDefinition | None,
+    docs: list[dict[str, Any]],
+    get_access_token: Any = None,
+    time_zone: str | None = None,
+    on_progress: Any = None,
 ) -> tuple[dict[str, Any] | None, str]:
-    project = (settings.get("gcp_project") or "").strip()
-    engine_id = (settings.get("discovery_engine_id") or "").strip()
-    location = (settings.get("discovery_location") or "global").strip()
-    if not project or not engine_id:
-        return None, "Discovery Engine project/engine ID not configured — fell back to GeminiAgent Sandbox Engine"
+    """One turn against the Gemini Enterprise agent via StreamAssist, as the signed-in Google user.
 
-    try:
-        token = await asyncio.to_thread(_get_gcp_access_token)
-        host_prefix = "" if location == "global" else f"{location}-"
-        url = (
-            f"https://{host_prefix}discoveryengine.googleapis.com/v1alpha/"
-            f"projects/{project}/locations/{location}/collections/default_collection/"
-            f"engines/{engine_id}/assistants/default_assistant:streamAssist"
-        )
-        body = {
-            "query": {"text": f"{SYSTEM_INSTRUCTIONS}\n\n{full_prompt}"},
-        }
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "X-Goog-User-Project": project,
-            "Content-Type": "application/json",
-        }
-        async with httpx.AsyncClient(timeout=180.0) as client:
-            r = await client.post(url, headers=headers, json=body)
-            r.raise_for_status()
-            chunks = r.json()
-            joined, model_used = _extract_stream_assist_text(chunks)
-            label = f"gemini_enterprise:{engine_id}" + (f" ({model_used})" if model_used else "")
-            parsed = _extract_json_block(joined)
-            if parsed:
-                return parsed, label
-            if joined.strip():
-                return {"content": joined.strip(), "citations": [], "actions": []}, label
-            return None, "Gemini Enterprise returned empty response"
-    except Exception as exc:
-        logger.warning("Gemini Enterprise :streamAssist failed: %s", exc)
-        return None, f"Gemini Enterprise error ({type(exc).__name__}) — fell back to GeminiAgent Sandbox Engine"
+    Without a per-user token provider (local single-user mode) the backend's own ADC identity is used.
+    """
+    if get_access_token is None and auth_mode() == "google_oauth":
+        # Never fall back to the server's own identity when users are meant to call the agent as themselves.
+        return None, "No Google sign-in is attached to this request. Sign in with Google and try again."
+    query_text = build_assist_query(
+        prompt=prompt,
+        host_app=host_app,
+        context=context,
+        skill=skill,
+        doc_block=_select_relevant_doc_chunks(prompt, docs) if docs else "",
+    )
+    result, info = await call_stream_assist(
+        settings=settings,
+        session_id=session_id,
+        user_id=user_id,
+        query_text=query_text,
+        get_access_token=get_access_token or _adc_access_token,
+        time_zone=time_zone,
+        on_progress=on_progress,
+    )
+    if result is not None and host_app == "excel":
+        insert = table_insert_action(result["content"], context)
+        if insert:
+            result["actions"] = [insert]
+    if result is not None:
+        # No live Office tool reads happen on this path, so nothing it proposes may auto-apply.
+        result["_ungrounded"] = True
+    return result, info
 
 
 # ---------------------------------------------------------------------------
@@ -1670,7 +1660,15 @@ async def run_gemini_agent_turn(
     execution_mode: ExecutionMode = "step_by_step",
     live_tool_caller: LiveToolCaller | None = None,
     on_progress: Any = None,
+    user_id: str = "local-user",
+    user_access_token: Any = None,
+    time_zone: str | None = None,
 ) -> tuple[GeminiAgentMessage, dict[str, Any]]:
+    """Run one assistant turn.
+
+    ``user_access_token`` is an async callable returning the signed-in user's Google access token
+    (Google Identity mode); the Gemini Enterprise provider calls StreamAssist with it.
+    """
     settings = get_settings()
     policy = get_admin_policy()
     disabled_set = {str(f).strip().lower() for f in (policy.get("disabled_features") or [])}
@@ -1733,7 +1731,19 @@ async def run_gemini_agent_turn(
         else:
             fallback_note = info
     elif provider == "gemini_enterprise":
-        result_dict, info = await _call_gemini_enterprise(settings, full_prompt)
+        result_dict, info = await _call_gemini_enterprise(
+            settings,
+            session_id=session_id,
+            user_id=user_id,
+            prompt=prompt,
+            host_app=host_app,
+            context=context,
+            skill=resolved_skill,
+            docs=docs,
+            get_access_token=user_access_token,
+            time_zone=time_zone,
+            on_progress=on_progress,
+        )
         if result_dict:
             provider_label = info
         else:

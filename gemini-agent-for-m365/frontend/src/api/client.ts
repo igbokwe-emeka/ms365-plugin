@@ -46,6 +46,98 @@ function authHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+/** Fired when the backend answers 401 so the task pane can show "Sign in with Google" again. */
+export const AUTH_REQUIRED_EVENT = 'geminiagent:auth-required';
+
+function signalAuthRequired(status: number): void {
+  if (status === 401) {
+    try {
+      window.dispatchEvent(new Event(AUTH_REQUIRED_EVENT));
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function userTimeZone(): string | undefined {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+declare const Office: any;
+
+export interface GoogleSignInResult {
+  sessionToken: string;
+  email: string;
+}
+
+/**
+ * Google sign-in through the Office Dialog API (task panes cannot open normal popups). The backend runs
+ * the OAuth code + PKCE exchange and keeps Google tokens server-side; the dialog returns only an opaque
+ * app session token. Outside Office (browser simulator) a same-origin popup is used instead.
+ */
+export async function signInWithGoogle(): Promise<GoogleSignInResult> {
+  if (typeof Office !== 'undefined' && typeof Office.onReady === 'function') {
+    await Office.onReady();
+  }
+  return openSignInWindow();
+}
+
+function openSignInWindow(): Promise<GoogleSignInResult> {
+  const startUrl = `${API_BASE || window.location.origin}/api/auth/google/start`;
+  const handle = (raw: any, resolve: (r: GoogleSignInResult) => void, reject: (e: Error) => void) => {
+    const msg = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (msg?.authenticated && msg.sessionToken) resolve({ sessionToken: msg.sessionToken, email: msg.email || '' });
+    else reject(new Error(msg?.error || 'Google sign-in failed.'));
+  };
+
+  if (typeof Office !== 'undefined' && Office?.context?.ui?.displayDialogAsync) {
+    return new Promise((resolve, reject) => {
+      Office.context.ui.displayDialogAsync(startUrl, { height: 60, width: 40, promptBeforeOpen: false }, (res: any) => {
+        if (res.status !== Office.AsyncResultStatus.Succeeded) {
+          reject(new Error(res.error?.message || 'Could not open the sign-in window.'));
+          return;
+        }
+        const dialog = res.value;
+        dialog.addEventHandler(Office.EventType.DialogMessageReceived, (arg: any) => {
+          dialog.close();
+          try {
+            handle(arg.message, resolve, reject);
+          } catch {
+            reject(new Error('Unreadable sign-in response.'));
+          }
+        });
+        dialog.addEventHandler(Office.EventType.DialogEventReceived, (arg: any) => {
+          // 12006 = user closed the dialog
+          reject(new Error(arg?.error === 12006 ? 'Sign-in window was closed.' : `Sign-in window error ${arg?.error}.`));
+        });
+      });
+    });
+  }
+
+  return new Promise((resolve, reject) => {
+    const popup = window.open(startUrl, 'geminiagent-google-signin', 'width=520,height=680');
+    if (!popup) {
+      reject(new Error('Pop-up blocked. Allow pop-ups for this page and try again.'));
+      return;
+    }
+    const expectedOrigin = API_BASE ? new URL(API_BASE).origin : window.location.origin;
+    const onMessage = (ev: MessageEvent) => {
+      if (ev.origin !== expectedOrigin || ev.source !== popup) return;
+      window.removeEventListener('message', onMessage);
+      try {
+        handle(ev.data, resolve, reject);
+      } catch {
+        reject(new Error('Unreadable sign-in response.'));
+      }
+    };
+    window.addEventListener('message', onMessage);
+  });
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
@@ -56,6 +148,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   if (!res.ok) {
+    signalAuthRequired(res.status);
     const errText = await res.text().catch(() => res.statusText);
     throw new Error(`API ${res.status}: ${errText}`);
   }
@@ -63,6 +156,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const geminiAgentApi = {
+  authConfig: () => request<{ auth_mode: string; google_sign_in: boolean }>('/api/auth/config'),
+  me: () => request<{ user_id: string; is_admin: boolean; auth_mode: string }>('/api/auth/me'),
+  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
   health: () =>
     request<{
       status: string;
@@ -126,7 +222,7 @@ export const geminiAgentApi = {
       shared_metrics: Record<string, any>;
     }>(`/api/sessions/${sessionId}/chat`, {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, time_zone: userTimeZone() }),
       signal,
     }),
   chatStream: async (
@@ -140,7 +236,7 @@ export const geminiAgentApi = {
       active_connectors?: string[];
     },
     callbacks: {
-      onStatus?: (stage: string) => void;
+      onStatus?: (stage: string, detail?: string) => void;
       onToolCall?: (tool: string, args: Record<string, any>) => void;
       onDelta?: (text: string) => void;
     },
@@ -153,10 +249,11 @@ export const geminiAgentApi = {
     const res = await fetch(`${API_BASE}/api/sessions/${sessionId}/chat/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, time_zone: userTimeZone() }),
       signal,
     });
     if (!res.ok || !res.body) {
+      signalAuthRequired(res.status);
       const errText = await res.text().catch(() => res.statusText);
       throw new Error(`API ${res.status}: ${errText}`);
     }
@@ -181,7 +278,7 @@ export const geminiAgentApi = {
         if (!dataLine) continue;
         try {
           const parsed = JSON.parse(dataLine);
-          if (evType === 'status') callbacks.onStatus?.(parsed.stage || 'thinking');
+          if (evType === 'status') callbacks.onStatus?.(parsed.stage || 'thinking', parsed.detail || '');
           else if (evType === 'tool_call') callbacks.onToolCall?.(parsed.tool || 'tool', parsed.args || {});
           else if (evType === 'delta') callbacks.onDelta?.(parsed.text || '');
           else if (evType === 'done') finalPayload = parsed;

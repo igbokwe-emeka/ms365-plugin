@@ -67,6 +67,8 @@ def _infer_default_provider() -> str:
     explicit = os.environ.get("GEMINI_AGENT_PROVIDER", "").strip()
     if explicit:
         return explicit
+    if os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip() and os.environ.get("DISCOVERY_ENGINE_ID", "").strip():
+        return "gemini_enterprise"
     if os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip():
         return "gemini_agent"
     if os.environ.get("GEMINI_API_KEY", "").strip():
@@ -83,6 +85,8 @@ DEFAULT_SETTINGS = {
     "gemini_agent_id": os.environ.get("GEMINI_AGENT_ID", ""),
     "discovery_engine_id": os.environ.get("DISCOVERY_ENGINE_ID", ""),
     "discovery_location": os.environ.get("DISCOVERY_LOCATION", "global"),
+    # Gemini Enterprise agent (e.g. Sobi) that StreamAssist routes to via agentsSpec; empty = default assistant.
+    "gemini_enterprise_agent_id": os.environ.get("GEMINI_ENTERPRISE_AGENT_ID", ""),
     "zero_data_retention": True,
     "require_human_approval": True,
     "execution_mode": "step_by_step",

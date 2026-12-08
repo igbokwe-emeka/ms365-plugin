@@ -133,6 +133,8 @@ export interface ProviderSettings {
   gemini_agent_id?: string;
   discovery_engine_id: string;
   discovery_location: string;
+  gemini_enterprise_agent_id?: string;
+  auth_mode?: string;
   zero_data_retention: boolean;
   require_human_approval: boolean;
   execution_mode?: ExecutionMode;

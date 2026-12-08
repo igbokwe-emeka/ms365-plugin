@@ -8,7 +8,7 @@ from .models import CellReadProvenance, OfficeContextSnapshot
 
 logger = logging.getLogger(__name__)
 
-MAX_TOOL_STEPS = 5
+MAX_TOOL_STEPS = 12
 
 # Tool schemas exposed to Gemini function calling (google-genai FunctionDeclaration format)
 OFFICE_TOOL_SPECS: list[dict[str, Any]] = [

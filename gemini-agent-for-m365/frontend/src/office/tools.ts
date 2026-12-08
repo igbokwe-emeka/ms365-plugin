@@ -10,6 +10,8 @@ import { readPowerPointContext } from './powerpointAdapter';
 import { readWordContext } from './wordAdapter';
 
 declare const Excel: any;
+declare const Word: any;
+declare const PowerPoint: any;
 
 function isLiveOfficeHost(): boolean {
   const g = globalThis as any;
@@ -80,7 +82,19 @@ export async function executeLiveOfficeTool(
           if (ws.isNullObject || String(ws.visibility || '').toLowerCase() === 'veryhidden') {
             return { ok: false, error: `Sheet '${sheetName}' not found or VeryHidden.` };
           }
-          const rng = ws.getRange(rangeAddr);
+          // Load ONLY dimensions first so huge requests like A:Z never freeze Excel before bounding
+          const rawRng = ws.getRange(rangeAddr);
+          rawRng.load('address,rowCount,columnCount');
+          await context.sync();
+
+          const totalRows = Number(rawRng.rowCount || 0);
+          const totalCols = Number(rawRng.columnCount || 0);
+          const boundedRows = Math.min(totalRows, MAX_TOOL_ROWS);
+          const boundedCols = Math.min(totalCols, MAX_TOOL_COLS);
+          const truncated = totalRows > MAX_TOOL_ROWS || totalCols > MAX_TOOL_COLS;
+          const rng = truncated
+            ? rawRng.getResizedRange(boundedRows - totalRows, boundedCols - totalCols)
+            : rawRng;
           rng.load('address,rowCount,columnCount,values,formulas,numberFormat,format/protection/locked');
           await context.sync();
           return {
@@ -89,6 +103,9 @@ export async function executeLiveOfficeTool(
             range_address: rng.address,
             rowCount: rng.rowCount,
             columnCount: rng.columnCount,
+            totalRows,
+            totalCols,
+            truncated,
             locked: Boolean(rng.format?.protection?.locked ?? true),
             values: slice2d(rng.values),
             formulas: slice2d(rng.formulas),
@@ -109,7 +126,15 @@ export async function executeLiveOfficeTool(
           if (ws.isNullObject || String(ws.visibility || '').toLowerCase() === 'veryhidden') {
             return { ok: false, error: `Sheet '${sheetName}' not found or VeryHidden.` };
           }
-          const rng = ws.getRange(rangeAddr);
+          const rawRng = ws.getRange(rangeAddr);
+          rawRng.load('address,rowCount,columnCount');
+          await context.sync();
+          const totalRows = Number(rawRng.rowCount || 0);
+          const totalCols = Number(rawRng.columnCount || 0);
+          const truncated = totalRows > MAX_TOOL_ROWS || totalCols > MAX_TOOL_COLS;
+          const rng = truncated
+            ? rawRng.getResizedRange(Math.min(totalRows, MAX_TOOL_ROWS) - totalRows, Math.min(totalCols, MAX_TOOL_COLS) - totalCols)
+            : rawRng;
           rng.load('address,rowIndex,columnIndex,values,formulas');
           await context.sync();
           const formulas: Array<{ row: number; col: number; formula: string; value: any }> = [];
@@ -128,7 +153,7 @@ export async function executeLiveOfficeTool(
               }
             }
           }
-          return { ok: true, sheet: ws.name, range_address: rng.address, formulas };
+          return { ok: true, sheet: ws.name, range_address: rng.address, truncated, totalRows, totalCols, formulas };
         });
       }
 
@@ -296,13 +321,94 @@ export async function executeLiveOfficeTool(
     }
 
     if (hostApp === 'powerpoint' && toolName === 'read_slide') {
+      const idx = Math.max(1, Number(args.slide_index || 1));
+      if (typeof PowerPoint !== 'undefined') {
+        return await PowerPoint.run(async (context: any) => {
+          const slides = context.presentation.slides;
+          slides.load('items/id');
+          await context.sync();
+          const total = slides.items.length;
+          if (idx > total) {
+            return { ok: false, error: `Slide ${idx} is out of range (presentation has ${total} slide(s)).` };
+          }
+          const sl = slides.items[idx - 1];
+          sl.shapes.load('items/id,items/name,items/type');
+          await context.sync();
+          const textShapeTypes = new Set(['geometricshape', 'textbox', 'placeholder']);
+          const textShapes = (sl.shapes.items || []).filter((sh: any) =>
+            textShapeTypes.has(String(sh?.type || '').toLowerCase())
+          );
+          for (const sh of textShapes) sh.textFrame.textRange.load('text');
+          if (textShapes.length > 0) await context.sync();
+          const texts = textShapes
+            .map((sh: any) => String(sh.textFrame?.textRange?.text || '').trim())
+            .filter(Boolean)
+            .map((t: string) => t.slice(0, 800));
+          return { ok: true, slide: { index: idx, id: String(sl.id || ''), texts }, slideCount: total };
+        });
+      }
       const ctx = await readPowerPointContext();
       const slides = (ctx.data?.slides || []) as Array<{ index: number; texts: string[] }>;
-      const idx = Number(args.slide_index || 1);
-      return { ok: true, slide: slides.find((s) => s.index === idx) || null, slideCount: ctx.data?.slideCount || slides.length };
+      const found = slides.find((s) => s.index === idx);
+      if (!found) {
+        return { ok: false, error: `Slide ${idx} not available in snapshot.` };
+      }
+      return { ok: true, slide: found, slideCount: ctx.data?.slideCount || slides.length };
     }
 
     if (hostApp === 'word' && toolName === 'read_doc_section') {
+      const query = String(args.query || '').trim();
+      if (typeof Word !== 'undefined') {
+        return await Word.run(async (context: any) => {
+          const paragraphs = context.document.body.paragraphs;
+          paragraphs.load('items/text,items/style');
+          await context.sync();
+          const allParas: Array<{ index: number; style: string; text: string }> = (paragraphs.items || [])
+            .map((p: any, i: number) => ({
+              index: i,
+              style: String(p.style || ''),
+              text: String(p.text || '').trim(),
+            }))
+            .filter((p: any) => p.text.length > 0);
+
+          const headings = allParas
+            .filter((p) => /heading/i.test(p.style))
+            .slice(0, 40)
+            .map((p) => ({ index: p.index, style: p.style, text: p.text.slice(0, 160) }));
+
+          if (query) {
+            const qLower = query.toLowerCase();
+            const matchIndices = allParas
+              .map((p, idx) => (p.text.toLowerCase().includes(qLower) ? idx : -1))
+              .filter((idx) => idx >= 0)
+              .slice(0, 8);
+            const sections = matchIndices.map((idx) => ({
+              matchParagraphIndex: allParas[idx].index,
+              heading: headings.filter((h) => h.index <= allParas[idx].index).pop()?.text || '',
+              paragraphs: allParas
+                .slice(Math.max(0, idx - 1), Math.min(allParas.length, idx + 4))
+                .map((p) => p.text.slice(0, 800)),
+            }));
+            return {
+              ok: true,
+              query,
+              matchCount: sections.length,
+              totalParagraphs: allParas.length,
+              headings,
+              sections,
+            };
+          }
+
+          const joined = allParas.map((p) => p.text).join('\n');
+          return {
+            ok: true,
+            totalParagraphs: allParas.length,
+            truncated: joined.length > 4500,
+            headings,
+            excerpt: joined.slice(0, 4500),
+          };
+        });
+      }
       const ctx = await readWordContext();
       return {
         ok: true,

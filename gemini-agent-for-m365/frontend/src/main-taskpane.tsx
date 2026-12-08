@@ -14,6 +14,21 @@ function getFallbackHostFromQuery(): HostApp {
   return 'excel';
 }
 
+function syncOfficeTheme(): void {
+  try {
+    const bg = String(Office?.context?.officeTheme?.bodyBackgroundColor || '').replace('#', '').trim();
+    if (bg.length === 6) {
+      const r = parseInt(bg.slice(0, 2), 16);
+      const g = parseInt(bg.slice(2, 4), 16);
+      const b = parseInt(bg.slice(4, 6), 16);
+      const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+      document.documentElement.dataset.theme = luminance < 0.5 ? 'dark' : 'light';
+    }
+  } catch {
+    // ignore outside live Office
+  }
+}
+
 const TaskPaneRoot: React.FC = () => {
   const [bridge, setBridge] = useState<OfficeHostBridge | null>(null);
   const [sessionId, setSessionId] = useState<string>('default-deal-session');
@@ -42,6 +57,7 @@ const TaskPaneRoot: React.FC = () => {
 
     if (typeof Office !== 'undefined' && typeof Office.onReady === 'function') {
       Office.onReady(() => {
+        syncOfficeTheme();
         const liveHost = detectLiveOfficeHost();
         if (liveHost) {
           mountBridge(liveHost, true);

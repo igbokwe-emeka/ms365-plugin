@@ -61,14 +61,34 @@ export async function readOutlookContext(): Promise<OfficeContextSnapshot> {
   const toList = Array.isArray(item.to)
     ? item.to.map((r: any) => r?.emailAddress || r?.displayName).filter(Boolean)
     : [];
+  const ccList = Array.isArray(item.cc)
+    ? item.cc.map((r: any) => r?.emailAddress || r?.displayName).filter(Boolean)
+    : [];
+  const attachments = Array.isArray(item.attachments)
+    ? item.attachments.map((a: any) => ({
+        id: String(a?.id || ''),
+        name: String(a?.name || ''),
+        contentType: String(a?.contentType || ''),
+        size: Number(a?.size || 0),
+      }))
+    : [];
 
   return {
     host_app: 'outlook',
     file_name: subject || 'Outlook Thread',
     active_view: sender ? `From: ${sender}` : 'Active Email',
     selection: subject,
-    summary: `Subject: ${subject} | From: ${sender} | Body: ${bodyText.slice(0, 420)}`,
-    data: { subject, sender, to: toList, body: bodyText.slice(0, 4000) },
+    summary: `Subject: ${subject} | From: ${sender} | Attachments: ${attachments.length} | Body: ${bodyText.slice(0, 420)}`,
+    data: {
+      subject,
+      sender,
+      to: toList,
+      cc: ccList,
+      conversationId: String(item.conversationId || ''),
+      itemId: String(item.itemId || ''),
+      attachments,
+      body: bodyText.slice(0, 4000),
+    },
   };
 }
 
@@ -79,6 +99,15 @@ export async function applyOutlookAction(action: ProposedAction): Promise<string
   // SAFETY GUARANTEE: Always open native compose form — NEVER auto-send!
   if (action.action_type === 'outlook_draft_reply') {
     const bodyHtml = escapeHtml(String(action.payload?.body || ''));
+    const useReplyAll = Boolean(action.payload?.replyAll);
+    if (useReplyAll && mailbox.item?.displayReplyAllForm) {
+      mailbox.item.displayReplyAllForm({ htmlBody: bodyHtml });
+      return 'Opened draft reply-all in Outlook compose form — waiting for you to review and click Send.';
+    }
+    if (!useReplyAll && mailbox.item?.displayReplyForm) {
+      mailbox.item.displayReplyForm({ htmlBody: bodyHtml });
+      return 'Opened draft reply in Outlook compose form — waiting for you to review and click Send.';
+    }
     if (mailbox.item?.displayReplyAllForm) {
       mailbox.item.displayReplyAllForm({ htmlBody: bodyHtml });
       return 'Opened draft reply in Outlook compose form — waiting for you to review and click Send.';

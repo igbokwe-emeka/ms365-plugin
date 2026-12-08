@@ -73,6 +73,10 @@ from .workspace_loader import load_full_bootstrap
 
 init_db()
 log_auth_mode()
+try:
+    purge_expired_records(retention_days=int(get_admin_policy().get("retention_days", 30)))
+except Exception:
+    pass
 
 
 def _require_session_access(session_id: str, principal: Principal, create: bool = True) -> None:

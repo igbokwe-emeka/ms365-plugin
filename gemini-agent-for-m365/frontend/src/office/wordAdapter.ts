@@ -31,8 +31,10 @@ async function findFullTextRange(context: any, body: any, target: string, occurr
     const results = body.search(target, { matchCase: false });
     results.load('items');
     await context.sync();
-    return results.items[occurrenceIndex] || results.items[0] || null;
+    // Never fall back to another occurrence: editing the wrong match is worse than reporting a miss.
+    return results.items[occurrenceIndex] || null;
   }
+  const scan = Math.max(5, occurrenceIndex + 5);
 
   const heads = body.search(target.slice(0, MAX_SEARCH_CHARS), { matchCase: false });
   const tails = body.search(target.slice(-MAX_SEARCH_CHARS), { matchCase: false });
@@ -41,8 +43,8 @@ async function findFullTextRange(context: any, body: any, target: string, occurr
   await context.sync();
 
   const pairs: Array<{ head: any; tail: any; rel: any }> = [];
-  for (const head of heads.items.slice(0, 5)) {
-    for (const tail of tails.items.slice(0, 5)) {
+  for (const head of heads.items.slice(0, scan)) {
+    for (const tail of tails.items.slice(0, scan)) {
       pairs.push({ head, tail, rel: head.compareLocationWith(tail) });
     }
   }
@@ -58,7 +60,9 @@ async function findFullTextRange(context: any, body: any, target: string, occurr
   await context.sync();
 
   const want = normalizeText(target);
-  return candidates.find((span) => normalizeText(String(span.text || '')) === want) || null;
+  // Pairs are generated head-major in document order, so the Nth exact match is the Nth occurrence.
+  const exact = candidates.filter((span) => normalizeText(String(span.text || '')) === want);
+  return exact[occurrenceIndex] || null;
 }
 
 export async function readWordContext(): Promise<OfficeContextSnapshot> {
@@ -137,7 +141,7 @@ export async function applyWordAction(action: ProposedAction): Promise<string> {
               applied += 1;
             } else {
               // Fail visibly rather than silently appending to the end of the document
-              missed.push(target.slice(0, 60));
+              missed.push(occ > 0 ? `${target.slice(0, 60)} (occurrence ${occ + 1})` : target.slice(0, 60));
             }
             continue;
           }

@@ -3,9 +3,12 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import uuid
 import zipfile
 import xml.etree.ElementTree as ET
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -28,13 +31,16 @@ from .db import (
     get_shared_metrics,
     get_usage_analytics,
     init_db,
+    is_reserved_session_id,
+    is_session_owner,
+    ADMIN_AUDIT_SESSION,
     list_audit_events,
     list_documents,
     list_messages,
     list_model_memory,
     list_sessions,
     list_workbook_contexts,
-    purge_expired_records,
+    purge_with_current_policy,
     save_admin_policy,
     save_document,
     save_message,
@@ -73,14 +79,44 @@ from .workspace_loader import load_full_bootstrap
 
 init_db()
 log_auth_mode()
-try:
-    purge_expired_records(retention_days=int(get_admin_policy().get("retention_days", 30)))
-except Exception:
-    pass
+RETENTION_PURGE_INTERVAL_SECONDS = 24 * 3600
+_logger = logging.getLogger("geminiagent.retention")
+
+
+def _run_retention_purge(trigger: str) -> dict[str, Any] | None:
+    try:
+        stats = purge_with_current_policy()
+    except Exception:
+        _logger.exception("Retention purge (%s) failed", trigger)
+        return None
+    add_audit_event(ADMIN_AUDIT_SESSION, "outlook", "retention_purge", f"Scheduled retention purge ({trigger})", {"trigger": trigger, **stats})
+    return stats
+
+
+async def _retention_loop() -> None:
+    """Purge on startup, then once a day, so retention holds on long-running servers (NFR-PRIV-1)."""
+    while True:
+        await asyncio.to_thread(_run_retention_purge, "scheduled")
+        await asyncio.sleep(RETENTION_PURGE_INTERVAL_SECONDS)
+
+
+_retention_task: asyncio.Task | None = None
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    global _retention_task
+    _retention_task = asyncio.create_task(_retention_loop())
+    try:
+        yield
+    finally:
+        _retention_task.cancel()
 
 
 def _require_session_access(session_id: str, principal: Principal, create: bool = True) -> None:
     """Create the session for the caller if it does not exist yet, then enforce the ACL."""
+    if is_reserved_session_id(session_id):
+        raise HTTPException(status_code=403, detail="Reserved session id.")
     if create:
         ensure_session(session_id, owner_user_id=principal.user_id)
     if not can_user_access_session(session_id, principal.user_id):
@@ -90,6 +126,7 @@ app = FastAPI(
     title="GeminiAgent for Microsoft 365 — Cross-App Orchestration API",
     version="1.0.0",
     description="Unified GeminiAgent backend powering Excel, PowerPoint, Word, and Outlook Add-ins with stateful cross-app memory and reviewable edits.",
+    lifespan=_lifespan,
 )
 
 app.add_middleware(
@@ -309,7 +346,7 @@ def api_put_settings(payload: ProviderSettings, principal: Principal = Depends(r
         data["gemini_api_key"] = existing.get("gemini_api_key", "")
     saved = save_settings(data)
     add_audit_event(
-        "default-deal-session",
+        ADMIN_AUDIT_SESSION,
         "outlook",
         "settings_updated",
         f"User '{principal.user_id}' switched GeminiAgent backend provider to {saved['provider']} ({saved['model']})",
@@ -592,7 +629,12 @@ async def api_clear_messages(
     session_id: str,
     principal: Principal = Depends(get_principal),
 ) -> dict[str, Any]:
-    _require_session_access(session_id, principal)
+    # Collaborators on a shared session may read it, but only the owner (or an admin, e.g. for an
+    # erasure request) may erase its history. Never auto-create a session on a delete.
+    if is_reserved_session_id(session_id) or get_session_meta(session_id) is None:
+        raise HTTPException(status_code=404 if not is_reserved_session_id(session_id) else 403, detail="Session not found.")
+    if not (principal.is_admin or is_session_owner(session_id, principal.user_id)):
+        raise HTTPException(status_code=403, detail="Only the session owner or an admin can clear its history.")
     deleted = clear_session_messages(session_id)
     add_audit_event(
         session_id,
@@ -727,7 +769,7 @@ def api_save_model_memory(
         shared_with_users=req.shared_with_users,
     )
     add_audit_event(
-        "default-deal-session",
+        ADMIN_AUDIT_SESSION,
         "excel",
         "model_memory_saved",
         f"Saved recurring model memory for '{req.model_name or req.workbook_fingerprint}' ({req.period_label})",
@@ -758,7 +800,7 @@ def api_create_skill(req: CreateSkillRequest, principal: Principal = Depends(req
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     add_audit_event(
-        "default-deal-session",
+        ADMIN_AUDIT_SESSION,
         req.apps[0] if req.apps else "excel",
         "skill_created",
         f"User '{principal.user_id}' saved reusable SKILL.md '{created.slash_command}' across {', '.join(created.apps)}",
@@ -779,7 +821,7 @@ def api_put_admin_policy(policy: AdminPolicy, principal: Principal = Depends(req
         raise HTTPException(status_code=413, detail="Admin policy JSON exceeds 256 KiB limit.")
     saved = save_admin_policy(policy.model_dump())
     add_audit_event(
-        "default-deal-session",
+        ADMIN_AUDIT_SESSION,
         "outlook",
         "admin_policy_updated",
         f"Admin '{principal.user_id}' updated organization policy",
@@ -791,9 +833,9 @@ def api_put_admin_policy(policy: AdminPolicy, principal: Principal = Depends(req
 @app.post("/api/admin/retention/purge")
 def api_purge_retention(principal: Principal = Depends(require_admin)) -> dict[str, Any]:
     days = int(get_admin_policy().get("retention_days", 30))
-    stats = purge_expired_records(retention_days=days)
+    stats = purge_with_current_policy()
     add_audit_event(
-        "default-deal-session",
+        ADMIN_AUDIT_SESSION,
         "outlook",
         "retention_purge",
         f"Admin '{principal.user_id}' purged records older than {days} day(s)",
@@ -899,7 +941,9 @@ def api_download_manifest(filename: str) -> FileResponse:
 async def ws_session(websocket: WebSocket, session_id: str) -> None:
     # Browsers cannot set Authorization on a WebSocket, so the token may come as ?token=.
     try:
-        principal = resolve_principal(
+        # JWT verification may fetch JWKS over the network; keep it off the event loop.
+        principal = await asyncio.to_thread(
+            resolve_principal,
             websocket.headers.get("authorization"),
             websocket.headers.get("x-geminiagent-user"),
             websocket.query_params.get("token"),

@@ -35,6 +35,7 @@ LOCAL_USER = "local-user"
 
 _JWKS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _JWKS_TTL_SECONDS = 3600
+_JWKS_FORCED_REFRESH_MIN_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -86,11 +87,15 @@ def _b64url_decode(segment: str) -> bytes:
     return base64.urlsafe_b64decode(segment + pad)
 
 
-def _fetch_jwks(tenant_id: str) -> dict[str, Any]:
+def _fetch_jwks(tenant_id: str, force: bool = False) -> dict[str, Any]:
+    """Tenant JWKS with a 1-hour cache. ``force`` refetches early (used on an unknown ``kid`` after key
+    rotation) but at most once per ``_JWKS_FORCED_REFRESH_MIN_SECONDS`` so bogus kids cannot hammer Entra.
+    Synchronous: call from a worker thread, never directly on the event loop."""
     now = time.time()
     cached = _JWKS_CACHE.get(tenant_id)
     if cached and (now - cached[0]) < _JWKS_TTL_SECONDS:
-        return cached[1]
+        if not force or (now - cached[0]) < _JWKS_FORCED_REFRESH_MIN_SECONDS:
+            return cached[1]
     import httpx
 
     url = f"https://login.microsoftonline.com/{tenant_id}/discovery/v2.0/keys"
@@ -120,6 +125,10 @@ def _verify_entra_jwt(token: str, tenant_id: str, client_id: str) -> Principal:
     try:
         jwks = _fetch_jwks(tenant_id)
         jwk = next((k for k in jwks.get("keys", []) if k.get("kid") == kid), None)
+        if not jwk:
+            # Entra rotated its signing keys since we cached the set: refetch once before rejecting.
+            jwks = _fetch_jwks(tenant_id, force=True)
+            jwk = next((k for k in jwks.get("keys", []) if k.get("kid") == kid), None)
         if not jwk:
             raise HTTPException(status_code=401, detail="Signing key not found in Entra JWKS.")
         from cryptography.hazmat.primitives import hashes

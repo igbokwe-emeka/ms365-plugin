@@ -102,6 +102,22 @@ export async function readPowerPointContext(): Promise<OfficeContextSnapshot> {
   });
 }
 
+/** Session-only undo snapshots for deleted slides (exported .pptx base64 is too large for document settings). */
+const DELETED_SLIDE_BACKUPS = new Map<string, { base64: string; prevSlideId: string; position: number }>();
+
+export async function revertPowerPointAction(action: ProposedAction): Promise<string> {
+  const backup = DELETED_SLIDE_BACKUPS.get(action.id);
+  if (!backup) return 'Action status reverted (no slide snapshot available to restore).';
+  return PowerPoint.run(async (context: any) => {
+    const opts: Record<string, any> = { formatting: 'KeepSourceFormatting' };
+    if (backup.prevSlideId) opts.targetSlideId = backup.prevSlideId;
+    context.presentation.insertSlidesFromBase64(backup.base64, opts);
+    await context.sync();
+    DELETED_SLIDE_BACKUPS.delete(action.id);
+    return `Re-inserted the deleted slide at position ${backup.position}.`;
+  });
+}
+
 export async function applyPowerPointAction(action: ProposedAction): Promise<string> {
   return PowerPoint.run(async (context: any) => {
     const slides = context.presentation.slides;
@@ -138,9 +154,22 @@ export async function applyPowerPointAction(action: ProposedAction): Promise<str
       const targetSlide = slides.items[idx];
       if (!targetSlide) throw new Error('Target slide not found.');
       if (op === 'delete') {
+        // Never clamp a delete onto a different slide than the one asked for.
+        const requested = Number(action.payload?.targetIndex);
+        if (!Number.isInteger(requested) || requested < 1 || requested > slides.items.length) {
+          throw new Error(`Slide ${action.payload?.targetIndex} does not exist (deck has ${slides.items.length}). Nothing was deleted.`);
+        }
+        // Snapshot the slide so Undo can re-insert it; without PowerPointApi 1.8 there is no snapshot, so refuse.
+        if (!pptApiSupported('1.8') || typeof targetSlide.exportAsBase64 !== 'function') {
+          throw new Error('Deleting a slide needs PowerPointApi 1.8 (slide export) so it can be undone. Delete it manually instead.');
+        }
+        const exported = targetSlide.exportAsBase64();
+        await context.sync();
+        const prevId = idx > 0 ? String(slides.items[idx - 1].id) : '';
+        DELETED_SLIDE_BACKUPS.set(action.id, { base64: String(exported.value), prevSlideId: prevId, position: idx + 1 });
         targetSlide.delete();
         await context.sync();
-        return `Deleted Slide ${idx + 1}.`;
+        return `Deleted Slide ${idx + 1}. Undo re-inserts it until this pane is closed.`;
       }
       if (op === 'move' && typeof targetSlide.moveTo === 'function') {
         const dest = Math.max(0, Math.min((action.payload?.toIndex || 1) - 1, slides.items.length - 1));

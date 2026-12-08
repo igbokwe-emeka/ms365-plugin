@@ -229,6 +229,9 @@ def get_session_meta(session_id: str) -> dict[str, Any] | None:
 
 def can_user_access_session(session_id: str, user_id: str) -> bool:
     """Enforces CBRE Req #14/#15: sessions are private to owner by default unless explicitly team-shared."""
+    if session_id.startswith("__"):
+        # Reserved streams (e.g. the admin audit stream) are never chat sessions; admins read them via admin APIs.
+        return False
     meta = get_session_meta(session_id)
     if meta is None:
         # Unknown sessions are never readable; callers create them first via ensure_session.
@@ -706,8 +709,22 @@ DEFAULT_ADMIN_POLICY: dict[str, Any] = {
     "allow_cross_app": True,
     "allow_feedback": True,
     "retention_days": 30,
+    "audit_retention_days": 365,
     "disabled_features": [],
 }
+
+# Organisation-level audit events (policy changes, purges, skills) live in this reserved stream,
+# which only admins can read; it is never a user chat session.
+ADMIN_AUDIT_SESSION = "__admin_audit__"
+
+
+def is_reserved_session_id(session_id: str) -> bool:
+    return session_id.startswith("__")
+
+
+def is_session_owner(session_id: str, user_id: str) -> bool:
+    meta = get_session_meta(session_id)
+    return bool(meta) and meta.get("owner_user_id") == user_id
 
 
 def get_admin_policy() -> dict[str, Any]:
@@ -732,16 +749,45 @@ def save_admin_policy(policy: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def purge_expired_records(retention_days: int = 30) -> dict[str, int]:
-    """Delete messages, documents, and audit entries older than retention_days (NFR-PRIV-1)."""
+def _cutoff_iso(days: int) -> str:
     from datetime import timedelta
 
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, int(retention_days)))).isoformat(timespec="seconds")
+    return (datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))).isoformat(timespec="seconds")
+
+
+def purge_expired_records(retention_days: int = 30, audit_retention_days: int = 365) -> dict[str, Any]:
+    """Delete user content older than retention_days (NFR-PRIV-1).
+
+    Covers every table that holds user/document content: messages, uploaded documents (extracted text
+    is the only stored copy of a file), context snapshots, workbook contexts and model memory.
+    Audit entries are evidence, so they follow the separate, longer audit_retention_days.
+    """
+    cutoff = _cutoff_iso(retention_days)
+    audit_cutoff = _cutoff_iso(max(int(audit_retention_days), 30))
+    stats: dict[str, Any] = {}
     with get_conn() as conn:
-        m_del = int(conn.execute("DELETE FROM messages WHERE created_at < ?", (cutoff,)).rowcount or 0)
-        d_del = int(conn.execute("DELETE FROM documents WHERE created_at < ?", (cutoff,)).rowcount or 0)
-        a_del = int(conn.execute("DELETE FROM audit_log WHERE created_at < ?", (cutoff,)).rowcount or 0)
-    return {"messages_deleted": m_del, "documents_deleted": d_del, "audit_events_deleted": a_del, "cutoff_utc": cutoff}
+        for key, table, column in (
+            ("messages_deleted", "messages", "created_at"),
+            ("documents_deleted", "documents", "created_at"),
+            ("context_snapshots_deleted", "context_snapshots", "updated_at"),
+            ("workbook_contexts_deleted", "workbook_contexts", "updated_at"),
+            ("model_memory_deleted", "model_memory", "created_at"),
+        ):
+            stats[key] = int(conn.execute(f"DELETE FROM {table} WHERE {column} < ?", (cutoff,)).rowcount or 0)
+        stats["audit_events_deleted"] = int(
+            conn.execute("DELETE FROM audit_log WHERE created_at < ?", (audit_cutoff,)).rowcount or 0
+        )
+    stats["cutoff_utc"] = cutoff
+    stats["audit_cutoff_utc"] = audit_cutoff
+    return stats
+
+
+def purge_with_current_policy() -> dict[str, Any]:
+    policy = get_admin_policy()
+    return purge_expired_records(
+        retention_days=int(policy.get("retention_days", 30)),
+        audit_retention_days=int(policy.get("audit_retention_days", 365)),
+    )
 
 
 def get_usage_analytics(days: int = 30) -> dict[str, Any]:

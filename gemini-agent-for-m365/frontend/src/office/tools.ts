@@ -208,40 +208,70 @@ export async function executeLiveOfficeTool(
           sheets.load('items/name,items/visibility');
           await context.sync();
           const visible = sheets.items.filter((s: any) => String(s.visibility || '').toLowerCase() === 'visible');
+          // Scan every used cell in bounded row blocks (never load a whole sheet at once), under a total
+          // cell budget; anything left unscanned is reported so the model never treats a miss as "absent".
+          const BLOCK_CELLS = 50000;
+          const TOTAL_CELL_BUDGET = 1000000;
+          const colLetters = (idx0: number): string => {
+            let s = '';
+            let n = idx0 + 1;
+            while (n > 0) {
+              const rem = (n - 1) % 26;
+              s = String.fromCharCode(65 + rem) + s;
+              n = Math.floor((n - 1) / 26);
+            }
+            return s;
+          };
           const matches: Array<{ sheet: string; addr: string; value: any; formula: any }> = [];
+          const notFullyScanned: string[] = [];
+          let scannedCells = 0;
           for (const ws of visible) {
-            if (matches.length >= maxResults) break;
-            const used = ws.getUsedRangeOrNullObject();
-            used.load('isNullObject,rowCount,columnCount,rowIndex,columnIndex,values,formulas');
+            if (matches.length >= maxResults || scannedCells >= TOTAL_CELL_BUDGET) {
+              notFullyScanned.push(ws.name);
+              continue;
+            }
+            const used = ws.getUsedRangeOrNullObject(true);
+            used.load('isNullObject,rowCount,columnCount,rowIndex,columnIndex');
             await context.sync();
             if (used.isNullObject) continue;
-            const maxR = Math.min(used.rowCount, 120);
-            const maxC = Math.min(used.columnCount, 30);
-            for (let r = 0; r < maxR && matches.length < maxResults; r++) {
-              for (let c = 0; c < maxC && matches.length < maxResults; c++) {
-                const v = used.values?.[r]?.[c];
-                const f = used.formulas?.[r]?.[c];
-                const hay = `${v ?? ''} ${f ?? ''}`.toLowerCase();
-                if (hay.includes(query)) {
-                  const colIdx = used.columnIndex + c + 1;
-                  let colLetters = '';
-                  let n = colIdx;
-                  while (n > 0) {
-                    const rem = (n - 1) % 26;
-                    colLetters = String.fromCharCode(65 + rem) + colLetters;
-                    n = Math.floor((n - 1) / 26);
+            const cols = used.columnCount;
+            const blockRows = Math.max(1, Math.floor(BLOCK_CELLS / Math.max(1, cols)));
+            let r0 = 0;
+            for (; r0 < used.rowCount; r0 += blockRows) {
+              if (matches.length >= maxResults || scannedCells >= TOTAL_CELL_BUDGET) break;
+              const rows = Math.min(blockRows, used.rowCount - r0);
+              const block = ws.getRangeByIndexes(used.rowIndex + r0, used.columnIndex, rows, cols);
+              block.load('values,formulas');
+              await context.sync();
+              scannedCells += rows * cols;
+              for (let r = 0; r < rows && matches.length < maxResults; r++) {
+                for (let c = 0; c < cols && matches.length < maxResults; c++) {
+                  const v = block.values?.[r]?.[c];
+                  const f = block.formulas?.[r]?.[c];
+                  const hay = `${v ?? ''} ${f ?? ''}`.toLowerCase();
+                  if (hay.includes(query)) {
+                    matches.push({
+                      sheet: ws.name,
+                      addr: `${colLetters(used.columnIndex + c)}${used.rowIndex + r0 + r + 1}`,
+                      value: v,
+                      formula: typeof f === 'string' && f.startsWith('=') ? f : null,
+                    });
                   }
-                  matches.push({
-                    sheet: ws.name,
-                    addr: `${colLetters}${used.rowIndex + r + 1}`,
-                    value: v,
-                    formula: typeof f === 'string' && f.startsWith('=') ? f : null,
-                  });
                 }
               }
             }
+            if (r0 < used.rowCount && matches.length < maxResults) notFullyScanned.push(ws.name);
           }
-          return { ok: true, query, count: matches.length, matches };
+          const truncated = matches.length >= maxResults || notFullyScanned.length > 0;
+          return {
+            ok: true,
+            query,
+            count: matches.length,
+            matches,
+            truncated,
+            sheetsNotFullyScanned: notFullyScanned,
+            scannedCells,
+          };
         });
       }
 
@@ -441,8 +471,18 @@ export async function executeLiveOfficeTool(
         );
       }
       if (toolName === 'read_mail_attachments') {
-        const g = globalThis as any;
-        const itemId = String(args.message_id || g.Office?.context?.mailbox?.item?.itemId || '');
+        // Ids from Graph results are already REST ids; the open item's id is EWS-format and must be converted.
+        let itemId = String(args.message_id || '');
+        if (!itemId) {
+          const g = globalThis as any;
+          const mailbox = g.Office?.context?.mailbox;
+          const ewsId = String(mailbox?.item?.itemId || '');
+          if (ewsId && typeof mailbox?.convertToRestId === 'function') {
+            itemId = mailbox.convertToRestId(ewsId, g.Office.MailboxEnums.RestVersion.v2_0);
+          } else if (ewsId) {
+            return { ok: false, error: 'Cannot convert the open item id for Microsoft Graph on this Outlook host.' };
+          }
+        }
         return await graphReadMailAttachments(itemId);
       }
     }

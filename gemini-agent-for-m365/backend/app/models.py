@@ -201,6 +201,8 @@ class AdminPolicy(BaseModel):
     allow_cross_app: bool = True
     allow_feedback: bool = True
     retention_days: int = Field(default=30, ge=1, le=3650)
+    # Audit evidence is kept longer than user content and on its own clock.
+    audit_retention_days: int = Field(default=365, ge=30, le=3650)
     disabled_features: list[str] = Field(default_factory=list)
 
 

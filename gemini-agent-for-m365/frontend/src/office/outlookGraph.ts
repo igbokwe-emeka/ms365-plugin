@@ -8,35 +8,17 @@
  * - Bulk mailbox reads are capped at 25 messages per call (FR-OL-2).
  */
 
+import { acquireGraphTokenSilent } from './graphAuth';
+
 const GRAPH_BASE = 'https://graph.microsoft.com/v1.0';
-const GRAPH_TOKEN_KEY = 'geminiAgentMsGraphToken';
 export const GRAPH_SCOPES = ['Mail.ReadWrite', 'Calendars.Read', 'User.Read', 'offline_access'] as const;
 
-export function getGraphAccessToken(): string {
-  try {
-    return window.localStorage.getItem(GRAPH_TOKEN_KEY) || '';
-  } catch {
-    return '';
-  }
-}
-
-export function setGraphAccessToken(token: string): void {
-  try {
-    if (token) window.localStorage.setItem(GRAPH_TOKEN_KEY, token);
-    else window.localStorage.removeItem(GRAPH_TOKEN_KEY);
-  } catch {
-    // ignore storage errors in restricted webviews
-  }
-}
-
 async function graphFetch<T = any>(path: string, init?: RequestInit): Promise<{ ok: true; data: T } | { ok: false; error: string }> {
-  const token = getGraphAccessToken();
-  if (!token) {
-    return {
-      ok: false,
-      error:
-        'Microsoft Graph is not signed in. Connect an Entra ID Graph token (scopes: Mail.ReadWrite, Calendars.Read, User.Read) in the browser to enable mailbox search, thread reading, and free/busy.',
-    };
+  let token: string;
+  try {
+    token = await acquireGraphTokenSilent(GRAPH_SCOPES);
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Microsoft Graph is not signed in.' };
   }
   try {
     const res = await fetch(`${GRAPH_BASE}${path}`, {

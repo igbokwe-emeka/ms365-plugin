@@ -9,7 +9,15 @@ interface CellBackup {
   formula: any;
   value: any;
   fillColor: string | null;
+  /** Structural undo: 'deleted_rows' re-inserts `addr` rows and restores `formulas`/`numberFormats` at `dataAddr`; 'renamed_sheet' renames `sheet` back to `value`. */
+  kind?: 'cell' | 'deleted_rows' | 'renamed_sheet';
+  dataAddr?: string;
+  formulas?: any[][];
+  numberFormats?: any[][];
 }
+
+/** Row deletes larger than this are refused: their snapshot would not fit the undo store. */
+const MAX_DELETE_SNAPSHOT_CELLS = 20000;
 
 const ACTION_BACKUPS = new Map<string, CellBackup[]>();
 const HIGHLIGHTED_CELLS: Array<{ sheet: string; addr: string; originalFill: string | null }> = [];
@@ -532,7 +540,16 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
         await context.sync();
         if (ws.isNullObject || ws.protection?.protected) continue;
         const rng = ws.getRange(fmt.range);
-        if (fmt.numberFormat) rng.numberFormat = [[fmt.numberFormat]];
+        if (fmt.numberFormat) {
+          // numberFormat needs a matrix matching the range's shape; a 1x1 array throws on multi-cell ranges.
+          rng.load('rowCount,columnCount');
+          await context.sync();
+          const nf = fmt.numberFormat;
+          if (rng.rowCount * rng.columnCount > 200000) {
+            throw new Error(`Range ${fmt.range} is too large for a number-format change; target the populated cells instead.`);
+          }
+          rng.numberFormat = Array.from({ length: rng.rowCount }, () => Array(rng.columnCount).fill(nf));
+        }
         if (typeof fmt.bold === 'boolean') rng.format.font.bold = fmt.bold;
         if (typeof fmt.italic === 'boolean') rng.format.font.italic = fmt.italic;
         if (fmt.fontColor) rng.format.font.color = fmt.fontColor;
@@ -560,20 +577,60 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
         const ws = wb.worksheets.getItemOrNullObject(String(action.payload?.sheet || ''));
         await context.sync();
         if (ws.isNullObject) throw new Error(`Sheet '${action.payload?.sheet}' not found.`);
+        const oldName = String(action.payload?.sheet || '');
         ws.name = String(action.payload?.newName || ws.name);
         await context.sync();
-        return `Renamed worksheet to '${ws.name}'.`;
+        persistBackupToDocumentSettings(action.id, [
+          { kind: 'renamed_sheet', sheet: String(ws.name), addr: '', formula: null, value: oldName, fillColor: null },
+        ]);
+        return `Renamed worksheet '${oldName}' to '${ws.name}'. Undo restores the old name.`;
       }
       if (op === 'insert_rows' || op === 'delete_rows') {
         const ws = wb.worksheets.getItemOrNullObject(String(action.payload?.sheet || ''));
         ws.protection.load('protected');
         await context.sync();
         if (ws.isNullObject || ws.protection?.protected) throw new Error('Sheet not found or protected.');
-        const rng = ws.getRange(String(action.payload?.range || '2:2'));
-        if (op === 'insert_rows') rng.insert(Excel.InsertShiftDirection.down);
-        else rng.delete(Excel.DeleteShiftDirection.up);
+        const sheetName = String(action.payload?.sheet || '');
+        const rowsAddr = String(action.payload?.range || '2:2');
+        const rng = ws.getRange(rowsAddr);
+        if (op === 'insert_rows') {
+          rng.insert(Excel.InsertShiftDirection.down);
+          await context.sync();
+          return `Inserted rows ${rowsAddr} on '${sheetName}'.`;
+        }
+        // Snapshot the populated part of the rows (formulas + number formats) before deleting, so Undo can re-insert them.
+        const rowsWhole = rng.getEntireRow();
+        rowsWhole.load('address');
+        const populated = rowsWhole.getIntersectionOrNullObject(ws.getUsedRange(true));
+        populated.load('address,rowCount,columnCount');
         await context.sync();
-        return `${op === 'insert_rows' ? 'Inserted' : 'Deleted'} rows ${action.payload?.range} on '${action.payload?.sheet}'.`;
+        const backup: CellBackup = {
+          kind: 'deleted_rows',
+          sheet: sheetName,
+          addr: String(rowsWhole.address).split('!').pop() || rowsAddr,
+          formula: null,
+          value: null,
+          fillColor: null,
+        };
+        if (!populated.isNullObject) {
+          if (populated.rowCount * populated.columnCount > MAX_DELETE_SNAPSHOT_CELLS) {
+            throw new Error(
+              `Refusing to delete ${populated.rowCount} populated row(s): too large to snapshot for undo. Delete them manually or in smaller batches.`
+            );
+          }
+          populated.load('formulas,numberFormat');
+          await context.sync();
+          backup.dataAddr = String(populated.address).split('!').pop();
+          backup.formulas = populated.formulas;
+          backup.numberFormats = populated.numberFormat;
+        }
+        rng.delete(Excel.DeleteShiftDirection.up);
+        await context.sync();
+        const persisted = persistBackupToDocumentSettings(action.id, [backup]);
+        return (
+          `Deleted rows ${rowsAddr} on '${sheetName}'. Undo re-inserts them with their formulas and number formats` +
+          `${persisted ? '' : ' (until this pane is closed)'}; references elsewhere that already turned into #REF! are not repaired.`
+        );
       }
       return 'Sheet management operation completed.';
     }
@@ -609,6 +666,30 @@ export async function revertExcelAction(action: ProposedAction): Promise<string>
   }
   return Excel.run(async (context: any) => {
     const wb = context.workbook;
+    const structural = backups.filter((b) => b.kind === 'deleted_rows' || b.kind === 'renamed_sheet');
+    if (structural.length > 0) {
+      for (const b of structural) {
+        const ws = wb.worksheets.getItemOrNullObject(b.sheet);
+        await context.sync();
+        if (ws.isNullObject) throw new Error(`Cannot undo: sheet '${b.sheet}' no longer exists.`);
+        if (b.kind === 'renamed_sheet') {
+          ws.name = String(b.value);
+        } else {
+          ws.getRange(b.addr).insert(Excel.InsertShiftDirection.down);
+          if (b.dataAddr && b.formulas) {
+            const target = ws.getRange(b.dataAddr);
+            target.formulas = b.formulas;
+            if (b.numberFormats) target.numberFormat = b.numberFormats;
+          }
+        }
+        await context.sync();
+      }
+      deleteBackupFromDocumentSettings(action.id);
+      return structural[0].kind === 'renamed_sheet'
+        ? `Renamed sheet back to '${structural[0].value}'.`
+        : `Re-inserted rows ${structural[0].addr} with their formulas and number formats.`;
+    }
+
     const bySheet = new Map<string, CellBackup[]>();
     for (const b of backups) {
       const list = bySheet.get(b.sheet) || [];

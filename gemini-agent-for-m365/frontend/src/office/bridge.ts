@@ -7,7 +7,7 @@ import {
   revertExcelAction,
 } from './excelAdapter';
 import { applyOutlookAction, readOutlookContext } from './outlookAdapter';
-import { applyPowerPointAction, readPowerPointContext } from './powerpointAdapter';
+import { applyPowerPointAction, readPowerPointContext, revertPowerPointAction } from './powerpointAdapter';
 import { applyWordAction, readWordContext } from './wordAdapter';
 
 declare const Office: any;
@@ -56,6 +56,7 @@ export function createLiveOfficeBridge(hostApp: HostApp): OfficeHostBridge {
     },
     revertAction: async (action: ProposedAction) => {
       if (hostApp === 'excel') return revertExcelAction(action);
+      if (hostApp === 'powerpoint') return revertPowerPointAction(action);
       return 'Action status reverted.';
     },
     clearHighlights: async () => {

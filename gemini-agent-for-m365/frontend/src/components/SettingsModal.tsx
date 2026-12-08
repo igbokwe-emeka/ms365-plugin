@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Cloud, Download, Shield, FileCheck2, X } from 'lucide-react';
 import { geminiAgentApi } from '../api/client';
+import { connectMicrosoftGraph, graphAuthConfigured } from '../office/graphAuth';
+import { GRAPH_SCOPES } from '../office/outlookGraph';
 import type { AuditEvent, GeminiAgentStatus, ProviderMode, ProviderSettings } from '../types/geminiAgent';
 
 interface SettingsModalProps {
@@ -17,6 +19,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, settings, on
   const [saving, setSaving] = useState(false);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [agentStatus, setAgentStatus] = useState<GeminiAgentStatus | null>(null);
+  const [graphStatus, setGraphStatus] = useState('');
 
   useEffect(() => {
     setForm(settings);
@@ -280,6 +283,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, settings, on
                     <Download size={13} /> manifest-outlook.xml
                   </a>
                 </div>
+              </div>
+              <div className="connector-row" style={{ alignItems: 'center' }}>
+                <div style={{ fontSize: 12 }}>
+                  <strong>Microsoft Graph (Outlook search, threads, attachments, free/busy)</strong>
+                  <div style={{ color: 'var(--text-muted)' }}>
+                    {graphAuthConfigured()
+                      ? graphStatus || 'Signs in with your Microsoft account; tokens stay in this task pane.'
+                      : 'Not configured: set VITE_ENTRA_CLIENT_ID for this build.'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!graphAuthConfigured()}
+                  onClick={async () => {
+                    try {
+                      await connectMicrosoftGraph(GRAPH_SCOPES);
+                      setGraphStatus('Connected.');
+                    } catch (err: any) {
+                      setGraphStatus(`Could not connect: ${err?.message || String(err)}`);
+                    }
+                  }}
+                >
+                  Connect Microsoft Graph
+                </button>
               </div>
               <div style={{ fontSize: 12, padding: 10, borderRadius: 8, background: 'var(--bg-subtle)', border: '1px solid var(--border-subtle)' }}>
                 <strong>Quick Sideload Taskpane URL:</strong> <code>https://localhost:3000/taskpane.html</code> (auto-detects{' '}

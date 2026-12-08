@@ -12,6 +12,7 @@ It includes an interactive **4-App Browser Simulator** (`GEMINI_AGENT_DEMO_MODE=
 
 | Document | Audience | What You Will Learn |
 | :--- | :--- | :--- |
+| **[Product Requirements Document (PRD)](docs/PRD.md)** | Product, Engineering, Security & Executive Reviewers | Authoritative product scope, personas, cross-app & CBRE Advisory use cases (`UC-01`–`13`), Google Identity + Gemini Enterprise `StreamAssist` architecture, functional (`FR-*`) & non-functional (`NFR-*`) requirements, and codebase traceability. |
 | **[User Guide](docs/USER_GUIDE.md)** | End Users, Analysts, M365 Admins | Quick start, 4-app simulator, sideloading into Excel/Word/PowerPoint/Outlook, Gemini Enterprise Google Sign-In & cloud provider setup, app-by-app workflows, personal/org skills, ZDR/ACL controls, and troubleshooting. |
 | **[Architecture Guide & Claude Comparison](docs/ARCHITECTURE.md)** | Architects, Engineering Leads, Evaluators | System architecture diagrams, SSE + WebSocket live tool loop, Gemini Enterprise `StreamAssist`, Office.js + Microsoft Graph bridge, deterministic Excel intelligence, 5-mode auth & ZDR model, and comparison to **Claude for Microsoft 365**. |
 | **[Implementation Details Guide](docs/IMPLEMENTATION_DETAILS.md)** | Software Engineers, Code Reviewers | Complete module map, REST/SSE/WebSocket API reference, SQLite & Fernet schema, 16 live Office.js/Graph tools, 19 structured `ProposedAction` types, OpenXML export pipeline, and production deployment checklist. |
@@ -22,7 +23,7 @@ It includes an interactive **4-App Browser Simulator** (`GEMINI_AGENT_DEMO_MODE=
 
 ## Key Capabilities
 
-- **One Shared Conversation Across All 4 M365 Apps:** Start an underwriting sensitivity in Excel, switch to PowerPoint to update the executive deck, redline the Investment Committee memo in Word, and stage a stakeholder reply in Outlook — synced in real time via WebSockets, SSE streaming (`/chat/stream` + instant **Stop**), and stateful server memory (`previous_interaction_id` / `StreamAssist` sessions).
+- **One Shared Conversation Across All 4 M365 Apps:** Start an underwriting sensitivity in Excel, switch to PowerPoint to update the executive deck, redline the Investment Committee memo in Word, and stage a stakeholder reply in Outlook — synced in real time via WebSockets, SSE streaming (`/api/chat` & `/chat/stream` + instant **Stop**), and stateful Gemini Enterprise `StreamAssist` sessions (`assist_sessions`).
 - **16 Live Office.js & Browser-Side Microsoft Graph Read Tools:** Bounded multi-step tool loop (`MAX_TOOL_STEPS = 12`) executing live inside the active task pane (`list_sheets`, `read_range`, `get_formulas`, `preflight_protection`, `search_workbook`, `list_named_ranges_and_tables`, `trace_precedents`, `trace_dependents`, `read_color_grid`, `read_slide`, `read_doc_section`, `read_mail_item`, `search_mailbox`, `read_mail_thread`, `find_meeting_times`, `read_mail_attachments`).
 - **Reviewable, Non-Destructive Edits & 1-Click Revert Across Hosts:**
   - **Excel:** Highlighted cell diffs with per-cell checkboxes, clickable citations (`'Assumptions_Scenarios'!E19`), verified `cells_read` provenance, Named-Range formula authoring, native Charts & PivotTables, formatting, sheet/row operations (`add`, `rename`, `reorder`, `insert_rows`, `delete_rows`), strict sheet/cell protection & inline Data Validation enforcement, and full **Revert** across cells, formulas, formatting, charts, pivots, and sheets.
@@ -31,7 +32,7 @@ It includes an interactive **4-App Browser Simulator** (`GEMINI_AGENT_DEMO_MODE=
   - **Outlook:** Browser-side Microsoft Graph (`Mail.ReadWrite`, `Calendars.Read` — tokens stay in the browser; `Mail.Send` is never requested) + **Draft-Only** compose safety (`draftOnly: true`).
 - **Deterministic Excel Intelligence Engine (`excel_intelligence.py`):** Pairs LLM reasoning with deterministic `openpyxl`/ZIP inspection for sheet/cell protection pre-flight, deep formula/error sweeps, 200-unit RGB colour-coded construction programmes, static `.xlsm` `vbaProject.bin` inspection & 60-plot circular-macro modernisation, 200-tab selective bulk planning, and messy tenancy schedule mapping.
 - **Portable Personal & Org `SKILL.md` Registry:** Ships 5 immutable governed skills (`/cre-underwriting-audit`, `/cre-ic-memo-redline`, `/cre-steerco-deck`, `/executive-inbox-triage`, `/m365-cross-app-briefing`), plus per-user **Personal Skills (`scope="personal"`)** for every analyst and admin-governed **Org Skills (`scope="org"`)**.
-- **5 Enterprise Authentication Modes & True ZDR (`security.py`, `google_identity.py`, `db.py`):** Supports **Google Identity OAuth 2.0 + PKCE** (calling **Gemini Enterprise `StreamAssist`** as the signed-in Google Workspace user), **Microsoft Entra ID RS256 JWKS SSO**, **Bearer Tokens**, **Trusted Header**, and **Local Single-User** (with non-loopback bind refusal), plus functional **Zero Data Retention** (`zero_data_retention: true` purges SQLite content & sets `"store": false`), WebSocket `Origin` validation, OpenXML zip-bomb protection, and untrusted prompt-injection warnings.
+- **5 Enterprise Authentication Modes & True ZDR (`security.py`, `google_identity.py`, `db.py`):** Supports **Google Identity OAuth 2.0 + PKCE** (calling **Gemini Enterprise `StreamAssist`** as the signed-in Google Workspace user), **Microsoft Entra ID RS256 JWKS SSO**, **Bearer Tokens**, **Trusted Header**, and **Local Single-User** (with non-loopback bind refusal), plus functional **Zero Data Retention** (`zero_data_retention: true` purges SQLite content & skips persistence), WebSocket `Origin` validation, OpenXML zip-bomb protection, and untrusted prompt-injection warnings.
 
 ---
 
@@ -104,6 +105,7 @@ For an in-depth architectural and capability comparison, read **[docs/ARCHITECTU
 .
 ├── README.md                                          # Repository overview & quick start
 ├── docs/
+│   ├── PRD.md                                         # Product Requirements Document (FR/NFR & CBRE scope)
 │   ├── USER_GUIDE.md                                  # End-user & admin guide
 │   ├── ARCHITECTURE.md                                # Architecture & Claude M365 comparison
 │   ├── IMPLEMENTATION_DETAILS.md                      # Developer & code review reference

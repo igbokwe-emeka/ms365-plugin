@@ -4,6 +4,7 @@ This directory contains the complete **GeminiAgent for Microsoft 365** applicati
 
 For full documentation, see the root guides:
 - **[Repository Overview](../README.md)**
+- **[Product Requirements Document (PRD)](../docs/PRD.md)**
 - **[User Guide](../docs/USER_GUIDE.md)**
 - **[Architecture Guide & Claude Comparison](../docs/ARCHITECTURE.md)**
 - **[Implementation Details Guide](../docs/IMPLEMENTATION_DETAILS.md)**

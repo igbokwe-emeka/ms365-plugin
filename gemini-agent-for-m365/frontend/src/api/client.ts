@@ -117,7 +117,8 @@ export const geminiAgentApi = {
       execution_mode?: ExecutionMode;
       context?: OfficeContextSnapshot | null;
       active_connectors?: string[];
-    }
+    },
+    signal?: AbortSignal
   ) =>
     request<{
       user_message: GeminiAgentMessage;
@@ -126,6 +127,77 @@ export const geminiAgentApi = {
     }>(`/api/sessions/${sessionId}/chat`, {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal,
+    }),
+  chatStream: async (
+    sessionId: string,
+    payload: {
+      prompt: string;
+      host_app: HostApp;
+      skill_name?: string | null;
+      execution_mode?: ExecutionMode;
+      context?: OfficeContextSnapshot | null;
+      active_connectors?: string[];
+    },
+    callbacks: {
+      onStatus?: (stage: string) => void;
+      onDelta?: (text: string) => void;
+    },
+    signal?: AbortSignal
+  ): Promise<{
+    user_message: GeminiAgentMessage;
+    assistant_message: GeminiAgentMessage;
+    shared_metrics: Record<string, any>;
+  }> => {
+    const res = await fetch(`${API_BASE}/api/sessions/${sessionId}/chat/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (!res.ok || !res.body) {
+      const errText = await res.text().catch(() => res.statusText);
+      throw new Error(`API ${res.status}: ${errText}`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalPayload: any = null;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split('\n\n');
+      buffer = blocks.pop() || '';
+      for (const block of blocks) {
+        const lines = block.split('\n');
+        let evType = 'message';
+        let dataLine = '';
+        for (const ln of lines) {
+          if (ln.startsWith('event:')) evType = ln.slice(6).trim();
+          else if (ln.startsWith('data:')) dataLine += ln.slice(5).trim();
+        }
+        if (!dataLine) continue;
+        try {
+          const parsed = JSON.parse(dataLine);
+          if (evType === 'status') callbacks.onStatus?.(parsed.stage || 'thinking');
+          else if (evType === 'delta') callbacks.onDelta?.(parsed.text || '');
+          else if (evType === 'done') finalPayload = parsed;
+          else if (evType === 'error') throw new Error(parsed.detail || 'Stream error');
+        } catch (err) {
+          if (evType === 'error') throw err;
+        }
+      }
+    }
+    if (!finalPayload) throw new Error('Stream ended without final response');
+    return finalPayload;
+  },
+  clearMessages: (sessionId: string) =>
+    request<{ ok: boolean; deleted: number }>(`/api/sessions/${sessionId}/messages`, { method: 'DELETE' }),
+  submitFeedback: (sessionId: string, messageId: string, rating: 'up' | 'down', comment = '') =>
+    request<{ ok: boolean }>(`/api/sessions/${sessionId}/feedback`, {
+      method: 'POST',
+      body: JSON.stringify({ message_id: messageId, rating, comment }),
     }),
   updateActionStatus: (sessionId: string, actionId: string, status: ActionStatus, applied_details: Record<string, any> = {}) =>
     request<{ ok: boolean; shared_metrics: Record<string, any> }>(

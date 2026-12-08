@@ -31,6 +31,30 @@
   --app-word-soft: #e7f0fd;
   --app-outlook: #0078d4;
   --app-outlook-soft: #e5f3ff;
+}
+
+/* NFR-UX-2: Follow OS / Office dark theme automatically */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg-app: #0f172a;
+    --bg-surface: #1e293b;
+    --bg-subtle: #172033;
+    --bg-muted: #263449;
+    --bg-hover: #334155;
+    --text-primary: #f1f5f9;
+    --text-secondary: #cbd5e1;
+    --text-muted: #94a3b8;
+    --border-subtle: #334155;
+    --border-strong: #475569;
+    --gemini-agent-blue: #60a5fa;
+    --gemini-agent-blue-hover: #3b82f6;
+    --gemini-agent-blue-soft: #1e3a5f;
+    --gemini-agent-teal: #2dd4bf;
+    --gemini-agent-teal-soft: #134e4a;
+  }
+}
+
+:root {
 
   /* Reviewable Diff & Status Tokens */
   --diff-amber-bg: #fef3c7;

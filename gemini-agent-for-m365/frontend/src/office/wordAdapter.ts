@@ -26,12 +26,12 @@ function normalizeText(s: string): string {
  * searching their head and tail, expanding head→tail, and checking that the expanded text equals the
  * whole target, so a long passage is never half-replaced.
  */
-async function findFullTextRange(context: any, body: any, target: string): Promise<any | null> {
+async function findFullTextRange(context: any, body: any, target: string, occurrenceIndex = 0): Promise<any | null> {
   if (target.length <= MAX_SEARCH_CHARS) {
     const results = body.search(target, { matchCase: false });
     results.load('items');
     await context.sync();
-    return results.items[0] || null;
+    return results.items[occurrenceIndex] || results.items[0] || null;
   }
 
   const heads = body.search(target.slice(0, MAX_SEARCH_CHARS), { matchCase: false });
@@ -130,7 +130,8 @@ export async function applyWordAction(action: ProposedAction): Promise<string> {
         for (const edit of edits) {
           const target = String(edit.deletedText || '').trim();
           if (target) {
-            const match = await findFullTextRange(context, doc.body, target);
+            const occ = typeof (edit as any).occurrenceIndex === 'number' ? (edit as any).occurrenceIndex : 0;
+            const match = await findFullTextRange(context, doc.body, target, occ);
             if (match) {
               match.insertText(edit.insertedText, Word.InsertLocation.replace);
               applied += 1;
@@ -188,7 +189,10 @@ export async function applyWordAction(action: ProposedAction): Promise<string> {
             return false;
           });
           if (match && typeof match.reply === 'function') {
-            match.reply(rep.replyText);
+            if (rep.replyText) match.reply(rep.replyText);
+            if ((rep as any).resolve === true) {
+              match.resolved = true;
+            }
             count += 1;
           } else {
             unmatched += 1;
@@ -202,6 +206,18 @@ export async function applyWordAction(action: ProposedAction): Promise<string> {
         }
         const missNote = unmatched > 0 ? ` (${unmatched} unmatched skipped)` : '';
         return `Posted ${count} comment reply(ies) in Word.${missNote}`;
+      }
+
+      if (action.action_type === 'word_insert_table') {
+        const headers: string[] = Array.isArray(action.payload?.headers) ? action.payload.headers.map(String) : [];
+        const rows: string[][] = Array.isArray(action.payload?.rows)
+          ? action.payload.rows.map((r: any[]) => r.map(String))
+          : [];
+        const values = headers.length ? [headers, ...rows] : rows;
+        if (values.length === 0 || values[0].length === 0) throw new Error('Word table payload is empty.');
+        doc.body.insertTable(values.length, values[0].length, Word.InsertLocation.end, values);
+        await context.sync();
+        return `Inserted ${values.length}×${values[0].length} native table in Word with Tracked Changes enabled.`;
       }
 
       return 'Word action completed.';

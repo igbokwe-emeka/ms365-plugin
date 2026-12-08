@@ -9,21 +9,24 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect, status
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from .config import CORS_ORIGINS, MANIFESTS_DIR, MAX_UPLOAD_BYTES
 from .connectors import list_connectors, toggle_connector
 from .db import (
     add_audit_event,
     can_user_access_session,
+    clear_session_messages,
     create_session,
     ensure_session,
+    get_admin_policy,
     get_context_snapshots,
     get_session_meta,
     get_settings,
     get_shared_metrics,
+    get_usage_analytics,
     init_db,
     list_audit_events,
     list_documents,
@@ -31,6 +34,8 @@ from .db import (
     list_model_memory,
     list_sessions,
     list_workbook_contexts,
+    purge_expired_records,
+    save_admin_policy,
     save_document,
     save_message,
     save_model_memory,
@@ -44,10 +49,12 @@ from .db import (
 from .excel_intelligence import extract_eml_text_and_attachments
 from .models import (
     ActionStatusUpdate,
+    AdminPolicy,
     ChatRequest,
     ChatResponse,
     CreateSkillRequest,
     ExportArtifactRequest,
+    FeedbackRequest,
     HostApp,
     ModelMemoryCreateRequest,
     OfficeContextSnapshot,
@@ -61,6 +68,7 @@ from .gemini_agent_engine import get_gemini_agent_status, run_gemini_agent_turn
 from .config import demo_mode_enabled
 from .office_tools import TOOL_HOSTS
 from .security import Principal, auth_mode, get_principal, log_auth_mode, require_admin, resolve_principal
+from .telemetry import record_otel_event
 from .workspace_loader import load_full_bootstrap
 
 init_db()
@@ -408,6 +416,10 @@ async def api_chat(
     principal: Principal = Depends(get_principal),
 ) -> ChatResponse:
     _require_session_access(session_id, principal)
+    policy = get_admin_policy()
+    effective_mode = req.execution_mode
+    if effective_mode == "automatic" and not policy.get("allow_automatic_mode", True):
+        effective_mode = "step_by_step"
     if req.context:
         upsert_context_snapshot(session_id, req.context.model_dump())
 
@@ -418,7 +430,7 @@ async def api_chat(
         host_app=req.host_app,
         content=req.prompt,
         skill_used=req.skill_name,
-        execution_mode=req.execution_mode,
+        execution_mode=effective_mode,
         created_at=utc_now(),
     )
     save_message(user_msg.model_dump())
@@ -430,23 +442,25 @@ async def api_chat(
         skill_name=req.skill_name,
         context=req.context,
         active_connectors=req.active_connectors,
-        execution_mode=req.execution_mode,
+        execution_mode=effective_mode,
         live_tool_caller=hub.call_client_tool,
     )
     save_message(assistant_msg.model_dump())
+    audit_meta = {
+        "user_id": principal.user_id,
+        "provider": assistant_msg.provider_used,
+        "execution_mode": effective_mode,
+        "cells_read_count": len(assistant_msg.cells_read),
+        "actions_proposed": len(assistant_msg.actions),
+    }
     add_audit_event(
         session_id,
         req.host_app,
         "chat_turn",
-        f"[{req.host_app.upper()} · {req.execution_mode}] {req.prompt[:110]}",
-        {
-            "user_id": principal.user_id,
-            "provider": assistant_msg.provider_used,
-            "execution_mode": req.execution_mode,
-            "cells_read_count": len(assistant_msg.cells_read),
-            "actions_proposed": len(assistant_msg.actions),
-        },
+        f"[{req.host_app.upper()} · {effective_mode}] {req.prompt[:110]}",
+        audit_meta,
     )
+    record_otel_event("gemini_agent.chat_turn", {"session_id": session_id, "host_app": req.host_app, **audit_meta})
 
     await hub.broadcast(
         session_id,
@@ -462,6 +476,149 @@ async def api_chat(
         assistant_message=assistant_msg,
         shared_metrics=shared_metrics,
     )
+
+
+@app.post("/api/sessions/{session_id}/chat/stream")
+async def api_chat_stream(
+    session_id: str,
+    req: ChatRequest,
+    request: Request,
+    principal: Principal = Depends(get_principal),
+) -> StreamingResponse:
+    """SSE streaming chat endpoint supporting real-time progress and client-side Stop/Cancel (FR-CORE-1, FR-CORE-3)."""
+    _require_session_access(session_id, principal)
+    policy = get_admin_policy()
+    effective_mode = req.execution_mode
+    if effective_mode == "automatic" and not policy.get("allow_automatic_mode", True):
+        effective_mode = "step_by_step"
+    if req.context:
+        upsert_context_snapshot(session_id, req.context.model_dump())
+
+    user_msg = GeminiAgentMessage(
+        id=f"usr-{uuid.uuid4().hex[:10]}",
+        session_id=session_id,
+        role="user",
+        host_app=req.host_app,
+        content=req.prompt,
+        skill_used=req.skill_name,
+        execution_mode=effective_mode,
+        created_at=utc_now(),
+    )
+    save_message(user_msg.model_dump())
+
+    async def event_stream():
+        def _sse(event: str, data: dict[str, Any]) -> str:
+            return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
+
+        yield _sse("status", {"stage": "started", "user_message": user_msg.model_dump()})
+        turn_task = asyncio.create_task(
+            run_gemini_agent_turn(
+                session_id=session_id,
+                prompt=req.prompt,
+                host_app=req.host_app,
+                skill_name=req.skill_name,
+                context=req.context,
+                active_connectors=req.active_connectors,
+                execution_mode=effective_mode,
+                live_tool_caller=hub.call_client_tool,
+            )
+        )
+        try:
+            while not turn_task.done():
+                if await request.is_disconnected():
+                    turn_task.cancel()
+                    return
+                yield _sse("status", {"stage": "thinking"})
+                await asyncio.sleep(0.25)
+            assistant_msg, shared_metrics = await turn_task
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            yield _sse("error", {"detail": f"{type(exc).__name__}: {exc}"})
+            return
+
+        save_message(assistant_msg.model_dump())
+        audit_meta = {
+            "user_id": principal.user_id,
+            "provider": assistant_msg.provider_used,
+            "execution_mode": effective_mode,
+            "cells_read_count": len(assistant_msg.cells_read),
+            "actions_proposed": len(assistant_msg.actions),
+        }
+        add_audit_event(
+            session_id,
+            req.host_app,
+            "chat_turn",
+            f"[{req.host_app.upper()} · {effective_mode}] {req.prompt[:110]}",
+            audit_meta,
+        )
+        record_otel_event("gemini_agent.chat_turn", {"session_id": session_id, "host_app": req.host_app, **audit_meta})
+
+        # Stream content in chunks for responsive rendering, then emit complete payload
+        text = assistant_msg.content or ""
+        chunk_size = 180
+        for i in range(0, len(text), chunk_size):
+            if await request.is_disconnected():
+                return
+            yield _sse("delta", {"text": text[i : i + chunk_size]})
+
+        await hub.broadcast(
+            session_id,
+            {
+                "type": "new_messages",
+                "user_message": user_msg.model_dump(),
+                "assistant_message": assistant_msg.model_dump(),
+                "shared_metrics": shared_metrics,
+            },
+        )
+        yield _sse(
+            "done",
+            {
+                "user_message": user_msg.model_dump(),
+                "assistant_message": assistant_msg.model_dump(),
+                "shared_metrics": shared_metrics,
+            },
+        )
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+@app.delete("/api/sessions/{session_id}/messages")
+async def api_clear_messages(
+    session_id: str,
+    principal: Principal = Depends(get_principal),
+) -> dict[str, Any]:
+    _require_session_access(session_id, principal)
+    deleted = clear_session_messages(session_id)
+    add_audit_event(
+        session_id,
+        "excel",
+        "history_cleared",
+        f"User '{principal.user_id}' cleared {deleted} message(s) in session",
+        {"user_id": principal.user_id, "deleted": deleted},
+    )
+    await hub.broadcast(session_id, {"type": "history_cleared"})
+    return {"ok": True, "deleted": deleted}
+
+
+@app.post("/api/sessions/{session_id}/feedback")
+def api_submit_feedback(
+    session_id: str,
+    body: FeedbackRequest,
+    principal: Principal = Depends(get_principal),
+) -> dict[str, Any]:
+    _require_session_access(session_id, principal)
+    if not get_admin_policy().get("allow_feedback", True):
+        raise HTTPException(status_code=403, detail="Feedback is disabled by administrator policy.")
+    ev = add_audit_event(
+        session_id,
+        "excel",
+        f"feedback_{body.rating}",
+        f"User '{principal.user_id}' rated message {body.message_id}: {body.rating}",
+        {"user_id": principal.user_id, "message_id": body.message_id, "rating": body.rating, "comment": body.comment[:400]},
+    )
+    record_otel_event("gemini_agent.feedback", {"session_id": session_id, "rating": body.rating, "message_id": body.message_id})
+    return {"ok": True, "id": ev["id"]}
 
 
 @app.post("/api/sessions/{session_id}/actions/{action_id}/status")
@@ -487,7 +644,11 @@ async def api_update_action_status(
         updated.get("app", "excel"),
         f"action_{body.status}",
         f"User '{principal.user_id}' {body.status.upper()} '{updated.get('title', action_id)}' in {updated.get('app', '').upper()}",
-        {"action_id": action_id, "action_type": updated.get("action_type"), "applied_details": body.applied_details},
+        {"user_id": principal.user_id, "action_id": action_id, "action_type": updated.get("action_type"), "applied_details": body.applied_details},
+    )
+    record_otel_event(
+        f"gemini_agent.action_{body.status}",
+        {"session_id": session_id, "action_id": action_id, "action_type": str(updated.get("action_type", "")), "user_id": principal.user_id},
     )
     await hub.broadcast(
         session_id,
@@ -509,6 +670,8 @@ async def api_upload_document(
     principal: Principal = Depends(get_principal),
 ) -> dict[str, Any]:
     _require_session_access(session_id, principal)
+    if not get_admin_policy().get("allow_uploads", True):
+        raise HTTPException(status_code=403, detail="File uploads are disabled by administrator policy.")
     raw = await file.read()
     if len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(
@@ -584,6 +747,8 @@ def api_list_skills(host_app: str | None = None, _: Principal = Depends(get_prin
 
 @app.post("/api/skills")
 def api_create_skill(req: CreateSkillRequest, principal: Principal = Depends(require_admin)) -> dict[str, Any]:
+    if not get_admin_policy().get("allow_skill_authoring", True):
+        raise HTTPException(status_code=403, detail="Skill authoring is disabled by administrator policy.")
     try:
         created = create_skill(req)
     except PermissionError as exc:
@@ -593,8 +758,49 @@ def api_create_skill(req: CreateSkillRequest, principal: Principal = Depends(req
         req.apps[0] if req.apps else "excel",
         "skill_created",
         f"User '{principal.user_id}' saved reusable SKILL.md '{created.slash_command}' across {', '.join(created.apps)}",
+        {"user_id": principal.user_id},
     )
     return created.model_dump()
+
+
+@app.get("/api/admin/policy")
+def api_get_admin_policy(_: Principal = Depends(get_principal)) -> dict[str, Any]:
+    return get_admin_policy()
+
+
+@app.put("/api/admin/policy")
+def api_put_admin_policy(policy: AdminPolicy, principal: Principal = Depends(require_admin)) -> dict[str, Any]:
+    raw_json = json.dumps(policy.model_dump())
+    if len(raw_json.encode("utf-8")) > 256 * 1024:
+        raise HTTPException(status_code=413, detail="Admin policy JSON exceeds 256 KiB limit.")
+    saved = save_admin_policy(policy.model_dump())
+    add_audit_event(
+        "default-deal-session",
+        "outlook",
+        "admin_policy_updated",
+        f"Admin '{principal.user_id}' updated organization policy",
+        {"user_id": principal.user_id, "policy": saved},
+    )
+    return saved
+
+
+@app.post("/api/admin/retention/purge")
+def api_purge_retention(principal: Principal = Depends(require_admin)) -> dict[str, Any]:
+    days = int(get_admin_policy().get("retention_days", 30))
+    stats = purge_expired_records(retention_days=days)
+    add_audit_event(
+        "default-deal-session",
+        "outlook",
+        "retention_purge",
+        f"Admin '{principal.user_id}' purged records older than {days} day(s)",
+        {"user_id": principal.user_id, **stats},
+    )
+    return {"ok": True, "retention_days": days, **stats}
+
+
+@app.get("/api/admin/analytics")
+def api_admin_analytics(days: int = 30, _: Principal = Depends(require_admin)) -> dict[str, Any]:
+    return get_usage_analytics(days=days)
 
 
 @app.put("/api/skills/{skill_name}")

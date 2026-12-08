@@ -685,3 +685,97 @@ def list_audit_events(limit: int = 50) -> list[dict[str, Any]]:
             d["metadata"] = json.loads(d.pop("metadata_json", "{}"))
             out.append(d)
         return out
+
+
+def clear_session_messages(session_id: str) -> int:
+    """Clear all chat messages and reset server-side interaction chain for a session (FR-CORE-5)."""
+    now = utc_now()
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+        conn.execute(
+            "UPDATE sessions SET last_interaction_id = '', updated_at = ? WHERE id = ?",
+            (now, session_id),
+        )
+        return int(cur.rowcount or 0)
+
+
+DEFAULT_ADMIN_POLICY: dict[str, Any] = {
+    "allow_uploads": True,
+    "allow_automatic_mode": True,
+    "allow_skill_authoring": True,
+    "allow_cross_app": True,
+    "allow_feedback": True,
+    "retention_days": 30,
+    "disabled_features": [],
+}
+
+
+def get_admin_policy() -> dict[str, Any]:
+    merged = dict(DEFAULT_ADMIN_POLICY)
+    with get_conn() as conn:
+        row = conn.execute("SELECT value_json FROM kv_settings WHERE key = 'admin_policy'").fetchone()
+        if row:
+            merged.update(json.loads(row["value_json"]))
+    return merged
+
+
+def save_admin_policy(policy: dict[str, Any]) -> dict[str, Any]:
+    merged = {**DEFAULT_ADMIN_POLICY, **policy}
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO kv_settings (key, value_json) VALUES ('admin_policy', ?)
+            ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json
+            """,
+            (json.dumps(merged),),
+        )
+    return merged
+
+
+def purge_expired_records(retention_days: int = 30) -> dict[str, int]:
+    """Delete messages, documents, and audit entries older than retention_days (NFR-PRIV-1)."""
+    from datetime import timedelta
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, int(retention_days)))).isoformat(timespec="seconds")
+    with get_conn() as conn:
+        m_del = int(conn.execute("DELETE FROM messages WHERE created_at < ?", (cutoff,)).rowcount or 0)
+        d_del = int(conn.execute("DELETE FROM documents WHERE created_at < ?", (cutoff,)).rowcount or 0)
+        a_del = int(conn.execute("DELETE FROM audit_log WHERE created_at < ?", (cutoff,)).rowcount or 0)
+    return {"messages_deleted": m_del, "documents_deleted": d_del, "audit_events_deleted": a_del, "cutoff_utc": cutoff}
+
+
+def get_usage_analytics(days: int = 30) -> dict[str, Any]:
+    """Per-user, per-app, per-day usage analytics (FR-ADM-8)."""
+    from datetime import timedelta
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, int(days)))).isoformat(timespec="seconds")
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT substr(created_at, 1, 10) AS day, host_app, event_type, metadata_json
+            FROM audit_log
+            WHERE created_at >= ?
+            ORDER BY day DESC
+            """,
+            (cutoff,),
+        ).fetchall()
+    by_day_app: dict[str, dict[str, int]] = {}
+    by_user: dict[str, int] = {}
+    totals_by_event: dict[str, int] = {}
+    for r in rows:
+        day = str(r["day"])
+        app = str(r["host_app"])
+        ev = str(r["event_type"])
+        meta = json.loads(r["metadata_json"] or "{}")
+        user = str(meta.get("user_id") or "unknown")
+        by_day_app.setdefault(day, {})
+        by_day_app[day][app] = by_day_app[day].get(app, 0) + 1
+        by_user[user] = by_user.get(user, 0) + 1
+        totals_by_event[ev] = totals_by_event.get(ev, 0) + 1
+    return {
+        "window_days": days,
+        "total_events": len(rows),
+        "by_day_app": by_day_app,
+        "by_user": by_user,
+        "by_event_type": totals_by_event,
+    }

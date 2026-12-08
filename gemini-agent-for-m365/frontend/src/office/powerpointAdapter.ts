@@ -104,12 +104,68 @@ export async function readPowerPointContext(): Promise<OfficeContextSnapshot> {
 
 export async function applyPowerPointAction(action: ProposedAction): Promise<string> {
   return PowerPoint.run(async (context: any) => {
-    const slideSpec = action.payload?.slide;
-    if (!slideSpec) return 'No slide payload found.';
-
     const slides = context.presentation.slides;
     slides.load('items/id');
     await context.sync();
+
+    if (action.action_type === 'powerpoint_insert_table') {
+      if (!pptApiSupported('1.8')) {
+        throw new Error('Native PowerPoint tables require PowerPointApi 1.8+.');
+      }
+      const idx = Math.max(0, Math.min((action.payload?.targetIndex || 1) - 1, Math.max(0, slides.items.length - 1)));
+      const targetSlide = slides.items[idx];
+      if (!targetSlide) throw new Error('No slide available for table insertion.');
+      const headers: string[] = Array.isArray(action.payload?.headers) ? action.payload.headers.map(String) : [];
+      const rows: string[][] = Array.isArray(action.payload?.rows)
+        ? action.payload.rows.map((r: any[]) => r.map(String))
+        : [];
+      const values = headers.length ? [headers, ...rows] : rows;
+      if (values.length === 0 || values[0].length === 0) throw new Error('Table payload is empty.');
+      targetSlide.shapes.addTable(values.length, values[0].length, {
+        left: 42,
+        top: 160,
+        width: 636,
+        height: Math.min(300, 32 * values.length),
+        values,
+      });
+      await context.sync();
+      return `Inserted native ${values.length}×${values[0].length} table on Slide ${idx + 1}.`;
+    }
+
+    if (action.action_type === 'powerpoint_manage_slides') {
+      const op = String(action.payload?.operation || '');
+      const idx = Math.max(0, Math.min((action.payload?.targetIndex || 1) - 1, slides.items.length - 1));
+      const targetSlide = slides.items[idx];
+      if (!targetSlide) throw new Error('Target slide not found.');
+      if (op === 'delete') {
+        targetSlide.delete();
+        await context.sync();
+        return `Deleted Slide ${idx + 1}.`;
+      }
+      if (op === 'move' && typeof targetSlide.moveTo === 'function') {
+        const dest = Math.max(0, Math.min((action.payload?.toIndex || 1) - 1, slides.items.length - 1));
+        targetSlide.moveTo(dest);
+        await context.sync();
+        return `Moved Slide ${idx + 1} to position ${dest + 1}.`;
+      }
+      throw new Error(`Slide operation '${op}' is not supported on this PowerPoint host.`);
+    }
+
+    if (action.action_type === 'powerpoint_set_notes') {
+      const idx = Math.max(0, Math.min((action.payload?.targetIndex || 1) - 1, slides.items.length - 1));
+      const targetSlide = slides.items[idx];
+      const notesText = String(action.payload?.notes || '');
+      if (!targetSlide) throw new Error('Target slide not found.');
+      if (!targetSlide.notesSlide) {
+        throw new Error('Speaker notes editing is not exposed by this PowerPoint Office.js host version.');
+      }
+      targetSlide.notesSlide.notesTextFrame.textRange.text = notesText;
+      await context.sync();
+      return `Updated Speaker Notes on Slide ${idx + 1}.`;
+    }
+
+    const slideSpec = action.payload?.slide;
+    if (!slideSpec) return 'No slide payload found.';
 
     let targetSlide: any;
     if (action.action_type === 'powerpoint_add_slide' || slides.items.length === 0) {

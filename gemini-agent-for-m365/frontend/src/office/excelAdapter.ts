@@ -437,7 +437,145 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
       if (written === 0 && edits.length > 0 && blockedLocked + blockedValidation + blockedAddress > 0) {
         throw new Error(`No cells were changed. ${notes.join(' ')}`);
       }
+
+      // FR-XL-10: Post-write recalculate & verify optional check cells for newly introduced formula errors
+      const verifyCells = Array.isArray(action.payload?.verifyCells) ? (action.payload.verifyCells as Array<{ sheet: string; addr: string }>) : [];
+      if (written > 0 && verifyCells.length > 0) {
+        app.calculate(Excel.CalculationType.full);
+        await context.sync();
+        const errHits: string[] = [];
+        for (const vc of verifyCells.slice(0, 12)) {
+          const vws = wb.worksheets.getItemOrNullObject(vc.sheet);
+          await context.sync();
+          if (vws.isNullObject) continue;
+          const vrng = vws.getRange(vc.addr);
+          vrng.load('values');
+          await context.sync();
+          const val = String(vrng.values?.[0]?.[0] ?? '');
+          if (/#REF!|#DIV\/0!|#VALUE!|#NAME\?|#N\/A|#NUM!|#SPILL!/.test(val)) {
+            errHits.push(`'${vc.sheet}'!${vc.addr}=${val}`);
+          }
+        }
+        if (errHits.length > 0) {
+          notes.push(`WARNING: Post-write recalculation detected formula error(s): ${errHits.join(', ')}.`);
+        }
+      }
       return `Updated ${written} cell(s) in Excel with live formulas & protection respected.${notes.length ? ' ' + notes.join(' ') : ''}`;
+    }
+
+    if (action.action_type === 'excel_create_chart') {
+      const sheetName = String(action.payload?.sheet || '');
+      const sourceRange = String(action.payload?.sourceRange || '');
+      const chartType = String(action.payload?.chartType || 'ColumnClustered');
+      const title = String(action.payload?.title || 'Chart');
+      if (!sourceRange) throw new Error('excel_create_chart requires payload.sourceRange.');
+      const ws = sheetName ? wb.worksheets.getItemOrNullObject(sheetName) : wb.worksheets.getActiveWorksheet();
+      ws.load('name');
+      ws.protection.load('protected');
+      await context.sync();
+      if (ws.isNullObject) throw new Error(`Sheet '${sheetName}' not found.`);
+      if (ws.protection?.protected) throw new Error(`Sheet '${ws.name}' is protected; cannot insert chart.`);
+      const rng = ws.getRange(sourceRange);
+      const chart = ws.charts.add(chartType, rng, 'Auto');
+      chart.title.text = title;
+      chart.setPosition(String(action.payload?.topLeftCell || 'H2'), String(action.payload?.bottomRightCell || 'O18'));
+      await context.sync();
+      return `Inserted native ${chartType} chart "${title}" bound to '${ws.name}'!${sourceRange}.`;
+    }
+
+    if (action.action_type === 'excel_create_pivot') {
+      const name = String(action.payload?.name || `Pivot_${Date.now().toString().slice(-4)}`);
+      const sourceSheet = String(action.payload?.sourceSheet || '');
+      const sourceRange = String(action.payload?.sourceRange || '');
+      const destSheetName = String(action.payload?.destSheet || 'Pivot_Summary');
+      const destCell = String(action.payload?.destCell || 'A3');
+      if (!sourceRange) throw new Error('excel_create_pivot requires payload.sourceRange.');
+      wb.protection.load('protected');
+      const srcWs = sourceSheet ? wb.worksheets.getItemOrNullObject(sourceSheet) : wb.worksheets.getActiveWorksheet();
+      srcWs.load('name');
+      let dstWs = wb.worksheets.getItemOrNullObject(destSheetName);
+      dstWs.load('name');
+      await context.sync();
+      if (srcWs.isNullObject) throw new Error(`Source sheet '${sourceSheet}' not found.`);
+      if (dstWs.isNullObject) {
+        if (wb.protection?.protected) throw new Error('Workbook structure is protected; cannot add pivot sheet.');
+        dstWs = wb.worksheets.add(destSheetName);
+      }
+      const pt = wb.pivotTables.add(name, srcWs.getRange(sourceRange), dstWs.getRange(destCell));
+      for (const rField of (action.payload?.rowFields || []) as string[]) {
+        pt.rowHierarchies.add(pt.hierarchies.getItem(rField));
+      }
+      for (const cField of (action.payload?.columnFields || []) as string[]) {
+        pt.columnHierarchies.add(pt.hierarchies.getItem(cField));
+      }
+      for (const dField of (action.payload?.dataFields || []) as string[]) {
+        pt.dataHierarchies.add(pt.hierarchies.getItem(dField));
+      }
+      await context.sync();
+      return `Created native PivotTable "${name}" on '${destSheetName}'!${destCell}.`;
+    }
+
+    if (action.action_type === 'excel_format_range') {
+      const formats = (action.payload?.formats || []) as Array<{
+        sheet: string;
+        range: string;
+        numberFormat?: string;
+        bold?: boolean;
+        italic?: boolean;
+        fontColor?: string;
+        fillColor?: string;
+      }>;
+      let styled = 0;
+      for (const fmt of formats) {
+        const ws = wb.worksheets.getItemOrNullObject(fmt.sheet);
+        ws.protection.load('protected');
+        await context.sync();
+        if (ws.isNullObject || ws.protection?.protected) continue;
+        const rng = ws.getRange(fmt.range);
+        if (fmt.numberFormat) rng.numberFormat = [[fmt.numberFormat]];
+        if (typeof fmt.bold === 'boolean') rng.format.font.bold = fmt.bold;
+        if (typeof fmt.italic === 'boolean') rng.format.font.italic = fmt.italic;
+        if (fmt.fontColor) rng.format.font.color = fmt.fontColor;
+        if (fmt.fillColor) rng.format.fill.color = fmt.fillColor;
+        styled += 1;
+      }
+      await context.sync();
+      return `Applied formatting to ${styled} range(s) without modifying values or formulas.`;
+    }
+
+    if (action.action_type === 'excel_manage_sheets') {
+      wb.protection.load('protected');
+      await context.sync();
+      if (wb.protection?.protected) {
+        throw new Error('Workbook structure is protected; cannot add, rename, or reorder sheets.');
+      }
+      const op = String(action.payload?.operation || '');
+      if (op === 'add') {
+        const name = String(action.payload?.name || 'New_Sheet');
+        wb.worksheets.add(name);
+        await context.sync();
+        return `Added worksheet '${name}'.`;
+      }
+      if (op === 'rename') {
+        const ws = wb.worksheets.getItemOrNullObject(String(action.payload?.sheet || ''));
+        await context.sync();
+        if (ws.isNullObject) throw new Error(`Sheet '${action.payload?.sheet}' not found.`);
+        ws.name = String(action.payload?.newName || ws.name);
+        await context.sync();
+        return `Renamed worksheet to '${ws.name}'.`;
+      }
+      if (op === 'insert_rows' || op === 'delete_rows') {
+        const ws = wb.worksheets.getItemOrNullObject(String(action.payload?.sheet || ''));
+        ws.protection.load('protected');
+        await context.sync();
+        if (ws.isNullObject || ws.protection?.protected) throw new Error('Sheet not found or protected.');
+        const rng = ws.getRange(String(action.payload?.range || '2:2'));
+        if (op === 'insert_rows') rng.insert(Excel.InsertShiftDirection.down);
+        else rng.delete(Excel.DeleteShiftDirection.up);
+        await context.sync();
+        return `${op === 'insert_rows' ? 'Inserted' : 'Deleted'} rows ${action.payload?.range} on '${action.payload?.sheet}'.`;
+      }
+      return 'Sheet management operation completed.';
     }
 
     if (action.action_type === 'excel_audit_formulas') {

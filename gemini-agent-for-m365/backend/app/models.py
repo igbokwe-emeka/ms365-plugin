@@ -33,10 +33,18 @@ class ProposedAction(BaseModel):
         "excel_write_formulas",
         "excel_audit_formulas",
         "excel_cross_workbook_sync",
+        "excel_create_chart",
+        "excel_create_pivot",
+        "excel_format_range",
+        "excel_manage_sheets",
         "word_tracked_edit",
         "word_comment_reply",
+        "word_insert_table",
         "powerpoint_update_slide",
         "powerpoint_add_slide",
+        "powerpoint_insert_table",
+        "powerpoint_manage_slides",
+        "powerpoint_set_notes",
         "outlook_draft_reply",
         "outlook_schedule_meeting",
         "cross_app_sync",
@@ -184,3 +192,19 @@ class ExportArtifactRequest(BaseModel):
     session_id: str
     title: str = "GeminiAgent_M365_Deliverable"
     data: dict[str, Any] = Field(default_factory=dict)
+
+
+class AdminPolicy(BaseModel):
+    allow_uploads: bool = True
+    allow_automatic_mode: bool = True
+    allow_skill_authoring: bool = True
+    allow_cross_app: bool = True
+    allow_feedback: bool = True
+    retention_days: int = Field(default=30, ge=1, le=3650)
+    disabled_features: list[str] = Field(default_factory=list)
+
+
+class FeedbackRequest(BaseModel):
+    message_id: str
+    rating: Literal["up", "down"]
+    comment: str = ""

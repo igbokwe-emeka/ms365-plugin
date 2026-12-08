@@ -1,5 +1,11 @@
 import type { HostApp } from '../types/geminiAgent';
 import { readOutlookContext } from './outlookAdapter';
+import {
+  graphFindMeetingTimes,
+  graphReadMailAttachments,
+  graphReadMailThread,
+  graphSearchMailbox,
+} from './outlookGraph';
 import { readPowerPointContext } from './powerpointAdapter';
 import { readWordContext } from './wordAdapter';
 
@@ -167,6 +173,126 @@ export async function executeLiveOfficeTool(
           };
         });
       }
+
+      if (toolName === 'search_workbook') {
+        const query = String(args.query || '').trim().toLowerCase();
+        const maxResults = Math.max(1, Math.min(50, Number(args.max_results || 25)));
+        if (!query) return { ok: false, error: 'search_workbook requires a non-empty query.' };
+        return await Excel.run(async (context: any) => {
+          const sheets = context.workbook.worksheets;
+          sheets.load('items/name,items/visibility');
+          await context.sync();
+          const visible = sheets.items.filter((s: any) => String(s.visibility || '').toLowerCase() === 'visible');
+          const matches: Array<{ sheet: string; addr: string; value: any; formula: any }> = [];
+          for (const ws of visible) {
+            if (matches.length >= maxResults) break;
+            const used = ws.getUsedRangeOrNullObject();
+            used.load('isNullObject,rowCount,columnCount,rowIndex,columnIndex,values,formulas');
+            await context.sync();
+            if (used.isNullObject) continue;
+            const maxR = Math.min(used.rowCount, 120);
+            const maxC = Math.min(used.columnCount, 30);
+            for (let r = 0; r < maxR && matches.length < maxResults; r++) {
+              for (let c = 0; c < maxC && matches.length < maxResults; c++) {
+                const v = used.values?.[r]?.[c];
+                const f = used.formulas?.[r]?.[c];
+                const hay = `${v ?? ''} ${f ?? ''}`.toLowerCase();
+                if (hay.includes(query)) {
+                  const colIdx = used.columnIndex + c + 1;
+                  let colLetters = '';
+                  let n = colIdx;
+                  while (n > 0) {
+                    const rem = (n - 1) % 26;
+                    colLetters = String.fromCharCode(65 + rem) + colLetters;
+                    n = Math.floor((n - 1) / 26);
+                  }
+                  matches.push({
+                    sheet: ws.name,
+                    addr: `${colLetters}${used.rowIndex + r + 1}`,
+                    value: v,
+                    formula: typeof f === 'string' && f.startsWith('=') ? f : null,
+                  });
+                }
+              }
+            }
+          }
+          return { ok: true, query, count: matches.length, matches };
+        });
+      }
+
+      if (toolName === 'list_named_ranges_and_tables') {
+        return await Excel.run(async (context: any) => {
+          const wb = context.workbook;
+          const names = wb.names;
+          const sheets = wb.worksheets;
+          names.load('items/name,items/formula,items/value');
+          sheets.load('items/name,items/visibility');
+          await context.sync();
+          const visible = sheets.items.filter((s: any) => String(s.visibility || '').toLowerCase() === 'visible');
+          const tableLoads = visible.map((ws: any) => {
+            const tbls = ws.tables;
+            tbls.load('items/name');
+            return { ws, tbls };
+          });
+          await context.sync();
+          const tables: Array<{ sheet: string; name: string }> = [];
+          for (const { ws, tbls } of tableLoads) {
+            for (const t of tbls.items || []) {
+              tables.push({ sheet: ws.name, name: String(t.name || '') });
+            }
+          }
+          return {
+            ok: true,
+            namedRanges: (names.items || []).slice(0, 100).map((n: any) => ({
+              name: n.name,
+              formula: n.formula,
+              value: n.value,
+            })),
+            tables,
+          };
+        });
+      }
+
+      if (toolName === 'trace_precedents') {
+        const sheetName = String(args.sheet || '');
+        const addr = String(args.addr || 'A1');
+        return await Excel.run(async (context: any) => {
+          const ws = sheetName
+            ? context.workbook.worksheets.getItemOrNullObject(sheetName)
+            : context.workbook.worksheets.getActiveWorksheet();
+          ws.load('name,visibility');
+          await context.sync();
+          if (ws.isNullObject || String(ws.visibility || '').toLowerCase() === 'veryhidden') {
+            return { ok: false, error: `Sheet '${sheetName}' not found or VeryHidden.` };
+          }
+          const cell = ws.getRange(addr);
+          cell.load('address,values,formulas');
+          const supportsTrace = excelApiSupported('1.12');
+          let precObj: any = null;
+          if (supportsTrace) {
+            precObj = cell.getDirectPrecedents();
+            precObj.areas.load('items/address');
+          }
+          await context.sync();
+          const formula = cell.formulas?.[0]?.[0];
+          const precedents: string[] = supportsTrace
+            ? (precObj?.areas?.items || []).map((a: any) => String(a.address || ''))
+            : Array.from(
+                new Set(
+                  String(formula || '').match(/(?:'[^']+'|[A-Za-z0-9_]+)?!\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?|\$?[A-Z]{1,3}\$?\d+/g) || []
+                )
+              );
+          return {
+            ok: true,
+            sheet: ws.name,
+            addr: cell.address,
+            value: cell.values?.[0]?.[0] ?? null,
+            formula: typeof formula === 'string' && formula.startsWith('=') ? formula : null,
+            precedents,
+            method: supportsTrace ? 'ExcelApi_1.12_getDirectPrecedents' : 'formula_reference_parse',
+          };
+        });
+      }
     }
 
     if (hostApp === 'powerpoint' && toolName === 'read_slide') {
@@ -178,12 +304,41 @@ export async function executeLiveOfficeTool(
 
     if (hostApp === 'word' && toolName === 'read_doc_section') {
       const ctx = await readWordContext();
-      return { ok: true, excerpt: ctx.data?.excerpt || '', comments: ctx.data?.comments || [] };
+      return {
+        ok: true,
+        excerpt: ctx.data?.excerpt || '',
+        headings: ctx.data?.headings || [],
+        tables: ctx.data?.tables || [],
+        comments: ctx.data?.comments || [],
+      };
     }
 
-    if (hostApp === 'outlook' && toolName === 'read_mail_item') {
-      const ctx = await readOutlookContext();
-      return { ok: true, ...(ctx.data || {}) };
+    if (hostApp === 'outlook') {
+      if (toolName === 'read_mail_item') {
+        const ctx = await readOutlookContext();
+        return { ok: true, ...(ctx.data || {}) };
+      }
+      if (toolName === 'search_mailbox') {
+        return await graphSearchMailbox(String(args.query || ''), Number(args.top || 15));
+      }
+      if (toolName === 'read_mail_thread') {
+        const g = globalThis as any;
+        const convId = String(args.conversation_id || g.Office?.context?.mailbox?.item?.conversationId || '');
+        return await graphReadMailThread(convId);
+      }
+      if (toolName === 'find_meeting_times') {
+        return await graphFindMeetingTimes(
+          Array.isArray(args.attendees) ? args.attendees.map(String) : [],
+          Number(args.duration_minutes || 30),
+          args.start_iso ? String(args.start_iso) : undefined,
+          args.end_iso ? String(args.end_iso) : undefined
+        );
+      }
+      if (toolName === 'read_mail_attachments') {
+        const g = globalThis as any;
+        const itemId = String(args.message_id || g.Office?.context?.mailbox?.item?.itemId || '');
+        return await graphReadMailAttachments(itemId);
+      }
     }
 
     return { ok: false, error: `Tool '${toolName}' is not available in host '${hostApp}'.` };

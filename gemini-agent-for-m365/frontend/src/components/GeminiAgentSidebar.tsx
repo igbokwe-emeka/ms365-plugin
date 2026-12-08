@@ -147,6 +147,8 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const recognitionRef = useRef<any>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const [streamingText, setStreamingText] = useState('');
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -206,6 +208,8 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
         setDocuments((prev) =>
           prev.some((d) => d.id === ev.document.id) ? prev : [ev.document, ...prev]
         );
+      } else if (ev.type === 'history_cleared') {
+        setMessages([]);
       } else if (ev.type === 'tool_request' && ev.request_id && ev.tool) {
         executeLiveOfficeTool(bridge.hostApp, String(ev.tool), ev.args || {})
           .then((result) => {
@@ -253,11 +257,22 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
     );
   }, [input, skills]);
 
+  const handleStop = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setSending(false);
+    setStreamingText('');
+    showToast('Stopped current request.');
+  };
+
   const handleSend = async (overridePrompt?: string, overrideSkill?: string) => {
     const promptText = (overridePrompt ?? input).trim();
     if (!promptText || sending) return;
 
+    const controller = new AbortController();
+    abortRef.current = controller;
     setSending(true);
+    setStreamingText('');
     if (!overridePrompt) setInput('');
     const skillToUse = overrideSkill || selectedSkill?.name || null;
     setSelectedSkill(null);
@@ -265,14 +280,21 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
     try {
       const ctx = await bridge.getContext();
       const enabledConns = connectors.filter((c) => c.enabled).map((c) => c.id);
-      const res = await geminiAgentApi.chat(sessionId, {
-        prompt: promptText,
-        host_app: bridge.hostApp,
-        skill_name: skillToUse,
-        execution_mode: executionMode,
-        context: ctx,
-        active_connectors: enabledConns,
-      });
+      const res = await geminiAgentApi.chatStream(
+        sessionId,
+        {
+          prompt: promptText,
+          host_app: bridge.hostApp,
+          skill_name: skillToUse,
+          execution_mode: executionMode,
+          context: ctx,
+          active_connectors: enabledConns,
+        },
+        {
+          onDelta: (chunk) => setStreamingText((prev) => prev + chunk),
+        },
+        controller.signal
+      );
 
       setMessages((prev) => {
         const ids = new Set(prev.map((m) => m.id));
@@ -294,9 +316,13 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
         }
       }
     } catch (err: any) {
-      showToast(`GeminiAgent request error: ${err?.message || 'Unknown error'}`);
+      if (err?.name !== 'AbortError') {
+        showToast(`GeminiAgent request error: ${err?.message || 'Unknown error'}`);
+      }
     } finally {
+      abortRef.current = null;
       setSending(false);
+      setStreamingText('');
     }
   };
 
@@ -858,6 +884,11 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
             </div>
           </div>
         )}
+        {streamingText && (
+          <div className="msg-card msg-assistant" style={{ opacity: 0.92 }}>
+            <div style={{ fontSize: 12.5, whiteSpace: 'pre-wrap' }}>{streamingText}</div>
+          </div>
+        )}
         <div ref={bottomRef} />
       </div>
 
@@ -952,14 +983,25 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
                 / Skills
               </button>
             </div>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={!input.trim() || sending}
-              onClick={() => handleSend()}
-            >
-              <Send size={13} aria-hidden="true" /> Ask GeminiAgent
-            </button>
+            {sending ? (
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ background: '#dc2626', color: '#fff', borderColor: '#dc2626' }}
+                onClick={handleStop}
+              >
+                Stop
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={!input.trim()}
+                onClick={() => handleSend()}
+              >
+                <Send size={13} aria-hidden="true" /> Ask GeminiAgent
+              </button>
+            )}
           </div>
         </div>
       </footer>

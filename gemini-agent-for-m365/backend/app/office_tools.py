@@ -89,6 +89,84 @@ OFFICE_TOOL_SPECS: list[dict[str, Any]] = [
             "properties": {},
         },
     },
+    {
+        "name": "search_workbook",
+        "description": "Search across visible sheets of the open Excel workbook for cells matching a label, value, or formula substring.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING", "description": "Case-insensitive text, value, or formula substring to search for."},
+                "max_results": {"type": "INTEGER", "description": "Maximum matching cells to return (default 25, max 50)."},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "list_named_ranges_and_tables",
+        "description": "List all Named Ranges and structured Excel Tables (with header names and addresses) in the open workbook.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {},
+        },
+    },
+    {
+        "name": "trace_precedents",
+        "description": "Trace direct precedent and dependent cell references for a specific formula cell in Excel.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "sheet": {"type": "STRING", "description": "Worksheet name."},
+                "addr": {"type": "STRING", "description": "Single cell address (e.g. 'E24')."},
+            },
+            "required": ["sheet", "addr"],
+        },
+    },
+    {
+        "name": "search_mailbox",
+        "description": "Search Outlook mailbox via browser-side Microsoft Graph (Mail.ReadWrite). Capped at 25 emails per call unless approved.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "query": {"type": "STRING", "description": "Keyword or KQL search string."},
+                "top": {"type": "INTEGER", "description": "Max emails to return (1-25)."},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "read_mail_thread",
+        "description": "Read all messages in the active Outlook conversation thread via browser-side Microsoft Graph with per-email citations.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "conversation_id": {"type": "STRING", "description": "Optional conversationId; defaults to the active email's thread."},
+            },
+        },
+    },
+    {
+        "name": "find_meeting_times",
+        "description": "Query attendee free/busy availability via browser-side Microsoft Graph (Calendars.Read) to propose open meeting slots.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "attendees": {"type": "ARRAY", "items": {"type": "STRING"}, "description": "Attendee email addresses."},
+                "duration_minutes": {"type": "INTEGER", "description": "Meeting length in minutes (default 30)."},
+                "start_iso": {"type": "STRING", "description": "Search window start (ISO-8601)."},
+                "end_iso": {"type": "STRING", "description": "Search window end (ISO-8601)."},
+            },
+            "required": ["attendees"],
+        },
+    },
+    {
+        "name": "read_mail_attachments",
+        "description": "List and extract text from .docx/.xlsx attachments on the active Outlook message via browser-side Microsoft Graph.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "message_id": {"type": "STRING", "description": "Optional Graph messageId; defaults to active email."},
+            },
+        },
+    },
 ]
 
 LiveToolCaller = Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any] | None]]
@@ -99,9 +177,16 @@ TOOL_HOSTS: dict[str, str] = {
     "read_range": "excel",
     "get_formulas": "excel",
     "preflight_protection": "excel",
+    "search_workbook": "excel",
+    "list_named_ranges_and_tables": "excel",
+    "trace_precedents": "excel",
     "read_slide": "powerpoint",
     "read_doc_section": "word",
     "read_mail_item": "outlook",
+    "search_mailbox": "outlook",
+    "read_mail_thread": "outlook",
+    "find_meeting_times": "outlook",
+    "read_mail_attachments": "outlook",
 }
 
 _CELL_RE = re.compile(r"^\$?([A-Za-z]{1,3})\$?(\d+)$")

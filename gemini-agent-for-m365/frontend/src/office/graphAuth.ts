@@ -1,13 +1,16 @@
 /**
- * Microsoft Graph token acquisition via MSAL Nested App Authentication (NAA).
+ * Microsoft Graph token acquisition via MSAL Nested App Authentication (NAA)
+ * with built-in fallback to Office.auth.getAccessToken({ forMSGraphAccess: true }).
  *
- * - Tokens are obtained and cached by MSAL inside the task pane (sessionStorage), never by our code,
+ * - Tokens are obtained and cached only in session memory / MSAL sessionStorage inside the task pane,
  *   never in localStorage, and never sent to the GeminiAgent backend.
- * - Silent acquisition is tried first; interactive consent needs a user gesture, so it is only
+ * - Silent acquisition is tried first; interactive consent requires a user gesture, so it is only
  *   triggered from an explicit "Connect Microsoft Graph" click (connectMicrosoftGraph).
  *
- * Configuration (Vite env): VITE_ENTRA_CLIENT_ID (required), VITE_ENTRA_TENANT_ID (default "organizations").
+ * Configuration (Vite env): VITE_ENTRA_CLIENT_ID (required for MSAL NAA), VITE_ENTRA_TENANT_ID (default "organizations").
  */
+
+declare const Office: any;
 
 const LEGACY_TOKEN_KEY = 'geminiAgentMsGraphToken';
 
@@ -17,7 +20,8 @@ type NestablePca = {
   acquireTokenPopup(req: { scopes: string[] }): Promise<TokenResult>;
 };
 
-let pcaPromise: Promise<NestablePca> | null = null;
+let pcaPromise: Promise<NestablePca | null> | null = null;
+let officeSsoSessionToken: { token: string; expiresAt: number } | null = null;
 
 function env(name: string): string {
   return String(((import.meta as any).env || {})[name] || '').trim();
@@ -33,25 +37,26 @@ export function clearLegacyGraphToken(): void {
 }
 
 export function graphAuthConfigured(): boolean {
-  return Boolean(env('VITE_ENTRA_CLIENT_ID'));
+  return Boolean(env('VITE_ENTRA_CLIENT_ID')) || Boolean(typeof Office !== 'undefined' && Office?.auth?.getAccessToken);
 }
 
-async function getPca(): Promise<NestablePca> {
+async function getOptionalMsalPca(): Promise<NestablePca | null> {
   const clientId = env('VITE_ENTRA_CLIENT_ID');
-  if (!clientId) {
-    throw new Error('Microsoft Graph sign-in is not configured: set VITE_ENTRA_CLIENT_ID for the add-in build.');
-  }
+  if (!clientId) return null;
   if (!pcaPromise) {
     const tenant = env('VITE_ENTRA_TENANT_ID') || 'organizations';
+    const pkgName = '@azure/msal-browser';
     pcaPromise = (async () => {
-      // @ts-ignore -- types come from @azure/msal-browser once `npm install` has run
-      const msal: any = await import('@azure/msal-browser');
-      return (await msal.createNestablePublicClientApplication({
-        auth: { clientId, authority: `https://login.microsoftonline.com/${tenant}` },
-        cache: { cacheLocation: 'sessionStorage' },
-      })) as NestablePca;
+      try {
+        const msal: any = await import(/* @vite-ignore */ pkgName);
+        return (await msal.createNestablePublicClientApplication({
+          auth: { clientId, authority: `https://login.microsoftonline.com/${tenant}` },
+          cache: { cacheLocation: 'sessionStorage' },
+        })) as NestablePca;
+      } catch {
+        return null;
+      }
     })();
-    // Allow a retry after a failed initialisation instead of caching the rejection forever.
     pcaPromise.catch(() => {
       pcaPromise = null;
     });
@@ -59,18 +64,44 @@ async function getPca(): Promise<NestablePca> {
   return pcaPromise;
 }
 
+async function acquireViaOfficeSso(interactive: boolean): Promise<string> {
+  if (!interactive && officeSsoSessionToken && Date.now() < officeSsoSessionToken.expiresAt) {
+    return officeSsoSessionToken.token;
+  }
+  if (typeof Office === 'undefined' || typeof Office?.auth?.getAccessToken !== 'function') {
+    throw new Error('Microsoft Graph sign-in is not configured (set VITE_ENTRA_CLIENT_ID or run inside a SSO-enabled Office host).');
+  }
+  const token: string = await Office.auth.getAccessToken({
+    allowSignInPrompt: interactive,
+    allowConsentPrompt: interactive,
+    forMSGraphAccess: true,
+  });
+  officeSsoSessionToken = { token, expiresAt: Date.now() + 45 * 60 * 1000 };
+  return token;
+}
+
 export class GraphConsentRequiredError extends Error {}
 
 /** Silent token for Graph; throws GraphConsentRequiredError when the user must click Connect. */
 export async function acquireGraphTokenSilent(scopes: readonly string[]): Promise<string> {
   clearLegacyGraphToken();
-  const pca = await getPca();
+  const pca = await getOptionalMsalPca();
+  if (pca) {
+    try {
+      const res = await pca.acquireTokenSilent({ scopes: [...scopes] });
+      return res.accessToken;
+    } catch (err: any) {
+      throw new GraphConsentRequiredError(
+        `Microsoft Graph needs consent or sign-in (${err?.errorCode || err?.name || 'interaction_required'}). ` +
+          'Click "Connect Microsoft Graph" in Settings, then retry.'
+      );
+    }
+  }
   try {
-    const res = await pca.acquireTokenSilent({ scopes: [...scopes] });
-    return res.accessToken;
+    return await acquireViaOfficeSso(false);
   } catch (err: any) {
     throw new GraphConsentRequiredError(
-      `Microsoft Graph needs consent or sign-in (${err?.errorCode || err?.name || 'interaction_required'}). ` +
+      `Microsoft Graph needs consent or sign-in (${err?.code || err?.name || 'interaction_required'}). ` +
         'Click "Connect Microsoft Graph" in Settings, then retry.'
     );
   }
@@ -78,6 +109,10 @@ export async function acquireGraphTokenSilent(scopes: readonly string[]): Promis
 
 /** Interactive sign-in/consent. Call only from a user click. */
 export async function connectMicrosoftGraph(scopes: readonly string[]): Promise<void> {
-  const pca = await getPca();
-  await pca.acquireTokenPopup({ scopes: [...scopes] });
+  const pca = await getOptionalMsalPca();
+  if (pca) {
+    await pca.acquireTokenPopup({ scopes: [...scopes] });
+    return;
+  }
+  await acquireViaOfficeSso(true);
 }

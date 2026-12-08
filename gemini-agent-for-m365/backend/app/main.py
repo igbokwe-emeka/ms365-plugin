@@ -375,9 +375,7 @@ def api_get_session(
     session_id: str,
     principal: Principal = Depends(get_principal),
 ) -> dict[str, Any]:
-    ensure_session(session_id, owner_user_id=principal.user_id)
-    if not can_user_access_session(session_id, principal.user_id):
-        raise HTTPException(status_code=403, detail="Private session: context sharing is not enabled for this user.")
+    _require_session_access(session_id, principal)
     meta = get_session_meta(session_id) or {}
     return {
         "session_id": session_id,
@@ -519,6 +517,11 @@ async def api_chat(
     )
 
 
+def _policy_allows(policy: dict[str, Any], flag_key: str, slug: str) -> bool:
+    disabled = {str(x).strip().lower() for x in (policy.get("disabled_features") or [])}
+    return bool(policy.get(flag_key, True)) and slug.lower() not in disabled
+
+
 @app.post("/api/sessions/{session_id}/chat/stream")
 async def api_chat_stream(
     session_id: str,
@@ -526,11 +529,11 @@ async def api_chat_stream(
     request: Request,
     principal: Principal = Depends(get_principal),
 ) -> StreamingResponse:
-    """SSE streaming chat endpoint supporting real-time progress and client-side Stop/Cancel (FR-CORE-1, FR-CORE-3)."""
+    """SSE streaming chat endpoint emitting live tool-step progress and cleanly cancelling without orphaned messages."""
     _require_session_access(session_id, principal)
     policy = get_admin_policy()
     effective_mode = req.execution_mode
-    if effective_mode == "automatic" and not policy.get("allow_automatic_mode", True):
+    if effective_mode == "automatic" and not _policy_allows(policy, "allow_automatic_mode", "automatic_mode"):
         effective_mode = "step_by_step"
     if req.context:
         upsert_context_snapshot(session_id, req.context.model_dump())
@@ -545,11 +548,18 @@ async def api_chat_stream(
         execution_mode=effective_mode,
         created_at=utc_now(),
     )
-    save_message(user_msg.model_dump())
 
     async def event_stream():
         def _sse(event: str, data: dict[str, Any]) -> str:
             return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
+
+        progress_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+        def _on_progress(ev: dict[str, Any]) -> None:
+            try:
+                progress_queue.put_nowait(ev)
+            except Exception:
+                pass
 
         yield _sse("status", {"stage": "started", "user_message": user_msg.model_dump()})
         turn_task = asyncio.create_task(
@@ -562,6 +572,7 @@ async def api_chat_stream(
                 active_connectors=req.active_connectors,
                 execution_mode=effective_mode,
                 live_tool_caller=hub.call_client_tool,
+                on_progress=_on_progress,
             )
         )
         try:
@@ -569,8 +580,13 @@ async def api_chat_stream(
                 if await request.is_disconnected():
                     turn_task.cancel()
                     return
+                while not progress_queue.empty():
+                    ev = progress_queue.get_nowait()
+                    yield _sse("tool_call", ev)
                 yield _sse("status", {"stage": "thinking"})
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.2)
+            while not progress_queue.empty():
+                yield _sse("tool_call", progress_queue.get_nowait())
             assistant_msg, shared_metrics = await turn_task
         except asyncio.CancelledError:
             return
@@ -578,6 +594,8 @@ async def api_chat_stream(
             yield _sse("error", {"detail": f"{type(exc).__name__}: {exc}"})
             return
 
+        # Persist user + assistant messages atomically after completion so Stop never leaves an orphaned prompt
+        save_message(user_msg.model_dump())
         save_message(assistant_msg.model_dump())
         audit_meta = {
             "user_id": principal.user_id,
@@ -850,22 +868,40 @@ def api_admin_analytics(days: int = 30, _: Principal = Depends(require_admin)) -
 
 
 @app.put("/api/skills/{skill_name}")
-def api_update_skill(skill_name: str, req: CreateSkillRequest, _: Principal = Depends(require_admin)) -> dict[str, Any]:
+def api_update_skill(skill_name: str, req: CreateSkillRequest, principal: Principal = Depends(require_admin)) -> dict[str, Any]:
+    if not _policy_allows(get_admin_policy(), "allow_skill_authoring", "skill_authoring"):
+        raise HTTPException(status_code=403, detail="Skill authoring is disabled by administrator policy.")
     try:
         updated = update_skill(skill_name, req)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
+    add_audit_event(
+        ADMIN_AUDIT_SESSION,
+        req.apps[0] if req.apps else "excel",
+        "skill_updated",
+        f"Admin '{principal.user_id}' updated SKILL.md '/{skill_name}'",
+        {"user_id": principal.user_id, "skill_name": skill_name},
+    )
     return updated.model_dump()
 
 
 @app.delete("/api/skills/{skill_name}")
-def api_delete_skill(skill_name: str, _: Principal = Depends(require_admin)) -> dict[str, Any]:
+def api_delete_skill(skill_name: str, principal: Principal = Depends(require_admin)) -> dict[str, Any]:
+    if not _policy_allows(get_admin_policy(), "allow_skill_authoring", "skill_authoring"):
+        raise HTTPException(status_code=403, detail="Skill authoring is disabled by administrator policy.")
     try:
         removed = delete_skill(skill_name)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     if not removed:
         raise HTTPException(status_code=404, detail="Skill not found")
+    add_audit_event(
+        ADMIN_AUDIT_SESSION,
+        "excel",
+        "skill_deleted",
+        f"Admin '{principal.user_id}' deleted SKILL.md '/{skill_name}'",
+        {"user_id": principal.user_id, "skill_name": skill_name},
+    )
     return {"ok": True, "deleted": skill_name}
 
 
@@ -949,6 +985,9 @@ async def ws_session(websocket: WebSocket, session_id: str) -> None:
             websocket.query_params.get("token"),
         )
     except HTTPException:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+    if is_reserved_session_id(session_id):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
     ensure_session(session_id, owner_user_id=principal.user_id)

@@ -12,6 +12,7 @@ import httpx
 from .config import WORKSPACE_ROOT, demo_mode_enabled
 from .connectors import get_connector_grounding_notes
 from .db import (
+    get_admin_policy,
     get_context_snapshots,
     get_session_interaction_id,
     get_settings,
@@ -46,10 +47,26 @@ SYSTEM_INSTRUCTIONS = """You are GeminiAgent for Microsoft 365 — Google's agen
 You share one unified stateful conversation and memory across all four Microsoft 365 apps.
 CRITICAL RULES:
 1. Every edit MUST respect enterprise guardrails and be reviewable by the user:
-   - Excel: propose input edits via `excel_update_cells` (NEVER overwrite formula cells or locked cells on password-protected sheets), explicit formula/named-range authoring via `excel_write_formulas`, cross-workbook transfers via `excel_cross_workbook_sync`, or audits via `excel_audit_formulas`. ALWAYS emit clickable cell citations (`'Assumptions_Scenarios'!C19`) AND populate `cells_read` listing every cell/range read as evidence.
-   - Word: propose edits via `word_tracked_edit` (applied with native Tracked Changes preserving heading styles/numbering) or `word_comment_reply`.
-   - PowerPoint: propose edits via `powerpoint_update_slide` or `powerpoint_add_slide` preserving corporate Slide Master, density <= 5 bullets, native editable charts/tables, and Speaker Notes.
-   - Outlook: propose drafts via `outlook_draft_reply` or `outlook_schedule_meeting` with `draftOnly: true` (NEVER auto-send).
+   - Excel:
+     * `excel_update_cells`: unlocked input cell edits (`payload.edits`: `[{sheet, addr, label, oldValue, newValue, rawValue}]`, optional `verifyCells`: `[{sheet, addr}]`). NEVER overwrite formula cells or locked cells on protected sheets (report them in `payload.blockedEdits`).
+     * `excel_write_formulas`: explicit formula/named-range authoring (`payload.edits` with `formula`, `payload.namedRanges`, `allowFormulaWrite: true`).
+     * `excel_create_chart`: native bound chart (`payload: {sheet, sourceRange, chartType, title, topLeftCell?, bottomRightCell?}`).
+     * `excel_create_pivot`: native PivotTable (`payload: {name, sourceSheet, sourceRange, destSheet, destCell, rowFields, columnFields?, dataFields}`).
+     * `excel_format_range`: range formatting (`payload: {formats: [{sheet, range, numberFormat?, bold?, italic?, fontColor?, fillColor?}]}`).
+     * `excel_manage_sheets`: sheet/row ops (`payload: {operation: "add"|"rename"|"insert_rows"|"delete_rows", name?, sheet?, newName?, range?}`).
+     * `excel_audit_formulas` or `excel_cross_workbook_sync`.
+     ALWAYS emit clickable cell citations (`'Assumptions_Scenarios'!C19`) AND use your read/preflight tools before proposing edits.
+   - Word:
+     * `word_tracked_edit`: native Tracked Changes (`payload: {edits: [{deletedText?, insertedText, sectionHeading?, occurrenceIndex?}]}`).
+     * `word_comment_reply`: reply/resolve comments (`payload: {replies: [{commentId?, targetCommentText?, replyText, resolve?: boolean}]}`).
+     * `word_insert_table`: native table (`payload: {headers: string[], rows: string[][]}`).
+   - PowerPoint:
+     * `powerpoint_update_slide` or `powerpoint_add_slide`: Slide Master placeholder updates (`payload: {targetIndex?, slide: {eyebrow?, headline, subtitle?, bullets?: string[]}}`).
+     * `powerpoint_insert_table`: native table (`payload: {targetIndex, headers: string[], rows: string[][]}`).
+     * `powerpoint_manage_slides`: reorder/delete (`payload: {operation: "delete"|"move", targetIndex, toIndex?}`).
+     * `powerpoint_set_notes`: speaker notes (`payload: {targetIndex, notes: string}`).
+   - Outlook:
+     * `outlook_draft_reply` (`payload: {to?, cc?, subject?, body, replyAll?: boolean, draftOnly: true}`) or `outlook_schedule_meeting` (`payload: {attendees, subject, location?, agenda?, start?, end?, durationMinutes?, draftOnly: true}`) — NEVER auto-send.
 2. Always respond ONLY with valid JSON matching this schema:
 {
   "content": "Concise, executive Markdown answer grounded in the active file, shared cross-app context, and uploaded docs.",
@@ -58,24 +75,17 @@ CRITICAL RULES:
   "actions": [
     {
       "app": "excel|powerpoint|word|outlook",
-      "action_type": "excel_update_cells|excel_write_formulas|excel_audit_formulas|excel_cross_workbook_sync|word_tracked_edit|word_comment_reply|powerpoint_update_slide|powerpoint_add_slide|outlook_draft_reply|outlook_schedule_meeting|cross_app_sync",
+      "action_type": "excel_update_cells|excel_write_formulas|excel_audit_formulas|excel_cross_workbook_sync|excel_create_chart|excel_create_pivot|excel_format_range|excel_manage_sheets|word_tracked_edit|word_comment_reply|word_insert_table|powerpoint_update_slide|powerpoint_add_slide|powerpoint_insert_table|powerpoint_manage_slides|powerpoint_set_notes|outlook_draft_reply|outlook_schedule_meeting|cross_app_sync",
       "title": "string",
       "summary": "string",
       "review_badge": "string",
-      "payload": {
-        "edits": [{"sheet": "Assumptions_Scenarios", "addr": "E19", "label": "Base Case Exit Cap Rate", "oldValue": "6.25%", "newValue": "6.50%", "rawValue": 0.065}],
-        "blockedEdits": [{"sheet": "Valuation", "addr": "D25", "reason": "Locked formula cell on password-protected worksheet"}],
-        "namedRanges": [{"name": "Target_Profit_On_Cost", "refersTo": "=Assumptions!$C$5"}],
-        "allowFormulaWrite": false,
-        "highlightColor": "#FEF3C7"
-      }
+      "payload": {}
     }
   ],
   "shared_metrics_updates": {},
   "harness_trace": [{"stage": "Stage 1", "label": "string", "status": "done", "detail": "string"}],
   "qa_certificate": [{"dimension": "string", "status": "PASS", "telemetry": "string"}]
 }
-For `excel_update_cells`, ALWAYS populate `payload.edits` with concrete `sheet`, `addr`, `label`, `oldValue`, `newValue`, and numeric `rawValue` (for unlocked inputs only). If the user asks to overwrite a locked formula or protected sheet cell, leave `payload.edits` empty (`[]`) and populate `payload.blockedEdits`. For `excel_write_formulas`, include `payload.namedRanges`, `payload.edits` (with `formula`), and `allowFormulaWrite: true`.
 """
 
 
@@ -1659,8 +1669,12 @@ async def run_gemini_agent_turn(
     active_connectors: list[str] | None = None,
     execution_mode: ExecutionMode = "step_by_step",
     live_tool_caller: LiveToolCaller | None = None,
+    on_progress: Any = None,
 ) -> tuple[GeminiAgentMessage, dict[str, Any]]:
     settings = get_settings()
+    policy = get_admin_policy()
+    disabled_set = {str(f).strip().lower() for f in (policy.get("disabled_features") or [])}
+    cross_app_allowed = bool(policy.get("allow_cross_app", True)) and "cross_app" not in disabled_set
     provider = settings.get("provider", "gemini_agent")
 
     # Resolve slash command skill automatically if prompt begins with /skill-name
@@ -1671,11 +1685,14 @@ async def run_gemini_agent_turn(
         first_token = prompt.strip().split()[0]
         resolved_skill = get_skill(first_token)
 
-    all_snapshots = get_context_snapshots(session_id)
-    workbook_contexts = list_workbook_contexts(session_id)
-    shared_metrics = get_shared_metrics(session_id)
+    raw_snapshots = get_context_snapshots(session_id)
+    all_snapshots = raw_snapshots if cross_app_allowed else ({host_app: raw_snapshots[host_app]} if host_app in raw_snapshots else {})
+    workbook_contexts = list_workbook_contexts(session_id) if (cross_app_allowed or host_app == "excel") else []
+    shared_metrics = get_shared_metrics(session_id) if cross_app_allowed else {}
     docs = list_documents(session_id)
     history = list_messages(session_id)
+    if not cross_app_allowed:
+        history = [m for m in history if m.get("host_app") == host_app]
     connector_notes = get_connector_grounding_notes(active_connectors or None)
 
     full_prompt = _build_llm_prompt(
@@ -1699,6 +1716,8 @@ async def run_gemini_agent_turn(
         live_caller=live_tool_caller,
         active_context=context,
         all_snapshots=all_snapshots,
+        allowed_hosts=None if cross_app_allowed else {host_app},
+        on_progress=on_progress,
     )
 
     if provider == "gemini_agent":

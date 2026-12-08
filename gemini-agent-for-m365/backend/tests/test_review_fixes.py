@@ -178,3 +178,106 @@ def test_otel_enabled_reflects_successful_init_not_env(monkeypatch: pytest.Monke
     monkeypatch.setattr(tel_mod, "_TRACER", None)
     assert tel_mod.otel_enabled() is False
     tel_mod.record_otel_event("noop", {"k": "v"})  # must not raise when disabled
+
+
+def test_entra_jwt_accepts_list_aud_and_rejects_mismatched_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    priv, jwk = _rsa_jwk("k-list")
+    monkeypatch.setattr(sec_mod, "_JWKS_CACHE", {"t-list": (time.time(), {"keys": [jwk]})})
+
+    def _sign(aud_val: Any) -> str:
+        header = _b64url(json.dumps({"alg": "RS256", "kid": "k-list"}).encode())
+        claims = _b64url(
+            json.dumps(
+                {
+                    "aud": aud_val,
+                    "iss": "https://login.microsoftonline.com/t-list/v2.0",
+                    "exp": time.time() + 600,
+                    "preferred_username": "alice@contoso.com",
+                }
+            ).encode()
+        )
+        sig = priv.sign(f"{header}.{claims}".encode(), padding.PKCS1v15(), hashes.SHA256())
+        return f"{header}.{claims}.{_b64url(sig)}"
+
+    p = sec_mod._verify_entra_jwt(_sign(["other-aud", "api://client-456"]), "t-list", "client-456")
+    assert p.user_id == "alice@contoso.com"
+
+    with pytest.raises(Exception):
+        sec_mod._verify_entra_jwt(_sign(["wrong-1", "wrong-2"]), "t-list", "client-456")
+
+
+def test_reserved_session_websocket_does_not_create_db_row() -> None:
+    from starlette.websockets import WebSocketDisconnect
+
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/ws/session/__admin_audit__"):
+            pass
+    assert db_mod.get_session_meta("__admin_audit__") is None
+
+
+def test_put_and_delete_skill_honor_allow_skill_authoring_policy() -> None:
+    orig = client.get("/api/admin/policy").json()
+    try:
+        # Create custom skill while allowed
+        r = client.post(
+            "/api/skills",
+            json={
+                "name": "temp-review-skill",
+                "title": "Temp",
+                "category": "Test",
+                "apps": ["excel"],
+                "description": "d",
+                "instructions": "i",
+            },
+        )
+        assert r.status_code == 200
+        # Disable skill authoring and verify both PUT and DELETE are blocked
+        client.put("/api/admin/policy", json={**orig, "allow_skill_authoring": False})
+        assert (
+            client.put(
+                "/api/skills/temp-review-skill",
+                json={
+                    "name": "temp-review-skill",
+                    "title": "Updated",
+                    "category": "Test",
+                    "apps": ["excel"],
+                    "description": "d",
+                    "instructions": "i2",
+                },
+            ).status_code
+            == 403
+        )
+        assert client.delete("/api/skills/temp-review-skill").status_code == 403
+    finally:
+        client.put("/api/admin/policy", json=orig)
+        client.delete("/api/skills/temp-review-skill")
+
+
+@pytest.mark.anyio
+async def test_allow_cross_app_false_blocks_cross_host_tools_and_system_instructions_complete() -> None:
+    from app.gemini_agent_engine import SYSTEM_INSTRUCTIONS
+    from app.models import OfficeContextSnapshot
+    from app.office_tools import ToolExecutionRecorder
+
+    for act in (
+        "excel_create_chart",
+        "excel_create_pivot",
+        "excel_format_range",
+        "excel_manage_sheets",
+        "word_insert_table",
+        "powerpoint_insert_table",
+        "powerpoint_manage_slides",
+        "powerpoint_set_notes",
+    ):
+        assert act in SYSTEM_INSTRUCTIONS
+
+    rec = ToolExecutionRecorder(
+        session_id="s-iso",
+        live_caller=None,
+        active_context=OfficeContextSnapshot(host_app="excel", file_name="M.xlsx"),
+        all_snapshots={},
+        allowed_hosts={"excel"},
+    )
+    blocked = await rec.execute("read_slide", {"slide_index": 1})
+    assert blocked["ok"] is False
+    assert "allow_cross_app=false" in blocked["error"]

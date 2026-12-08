@@ -14,12 +14,13 @@ interface SettingsModalProps {
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({ open, settings, onClose, onSave }) => {
   const ref = useRef<HTMLDialogElement>(null);
-  const [tab, setTab] = useState<'cloud' | 'deploy' | 'audit'>('cloud');
+  const [tab, setTab] = useState<'cloud' | 'deploy' | 'policy' | 'audit'>('cloud');
   const [form, setForm] = useState<ProviderSettings>(settings);
   const [saving, setSaving] = useState(false);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [agentStatus, setAgentStatus] = useState<GeminiAgentStatus | null>(null);
   const [graphStatus, setGraphStatus] = useState('');
+  const [policy, setPolicy] = useState<Record<string, any> | null>(null);
 
   useEffect(() => {
     setForm(settings);
@@ -32,6 +33,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, settings, on
       dlg.showModal();
       geminiAgentApi.getAuditLog().then(setAuditEvents).catch(() => {});
       geminiAgentApi.getGeminiAgentStatus().then(setAgentStatus).catch(() => {});
+      geminiAgentApi.getAdminPolicy().then(setPolicy).catch(() => {});
     }
     if (!open && dlg.open) dlg.close();
   }, [open]);
@@ -90,6 +92,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, settings, on
             onClick={() => setTab('deploy')}
           >
             Install in Microsoft 365
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${tab === 'policy' ? 'btn-primary' : 'btn-ghost'}`}
+            onClick={() => {
+              setTab('policy');
+              geminiAgentApi.getAdminPolicy().then(setPolicy).catch(() => {});
+            }}
+          >
+            Admin Policy
           </button>
           <button
             type="button"
@@ -313,6 +325,60 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, settings, on
                 <strong>Quick Sideload Taskpane URL:</strong> <code>https://localhost:3000/taskpane.html</code> (auto-detects{' '}
                 <code>Office.context.host</code> and connects to this exact GeminiAgent cross-app server).
               </div>
+            </div>
+          )}
+
+          {tab === 'policy' && policy && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                Organization feature gates &amp; retention policy (admin rights required to save).
+              </div>
+              {(
+                [
+                  ['allow_uploads', 'Allow reference file uploads (.pdf, .docx, .xlsx)'],
+                  ['allow_automatic_mode', 'Allow Automatic execution mode (≤10 input cells)'],
+                  ['allow_skill_authoring', 'Allow custom SKILL.md creation, update & deletion'],
+                  ['allow_cross_app', 'Allow cross-app context sharing across Excel, Word, PPT & Outlook'],
+                  ['allow_feedback', 'Allow thumbs up / down response feedback'],
+                ] as const
+              ).map(([key, label]) => (
+                <label key={key} className="connector-row" style={{ cursor: 'pointer', fontSize: 12 }}>
+                  <span>{label}</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(policy[key])}
+                    onChange={(e) => setPolicy({ ...policy, [key]: e.target.checked })}
+                  />
+                </label>
+              ))}
+              <div className="form-field">
+                <label htmlFor="retention-days">Content Retention TTL (days)</label>
+                <input
+                  id="retention-days"
+                  type="number"
+                  min={1}
+                  max={3650}
+                  className="form-input"
+                  value={policy.retention_days ?? 30}
+                  onChange={(e) => setPolicy({ ...policy, retention_days: Number(e.target.value || 30) })}
+                />
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={async () => {
+                  setSaving(true);
+                  try {
+                    const saved = await geminiAgentApi.saveAdminPolicy(policy);
+                    setPolicy(saved);
+                  } finally {
+                    setSaving(false);
+                  }
+                }}
+                disabled={saving}
+              >
+                {saving ? 'Saving Policy…' : 'Save Organization Policy'}
+              </button>
             </div>
           )}
 

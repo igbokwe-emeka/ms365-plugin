@@ -12,7 +12,6 @@
     "preview": "vite preview --port 5173 --host 127.0.0.1"
   },
   "dependencies": {
-    "@azure/msal-browser": "^4.11.0",
     "lucide-react": "^0.469.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"

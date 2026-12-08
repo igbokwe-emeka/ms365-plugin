@@ -149,6 +149,7 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
   const recognitionRef = useRef<any>(null);
   const abortRef = useRef<AbortController | null>(null);
   const [streamingText, setStreamingText] = useState('');
+  const [activeToolStatus, setActiveToolStatus] = useState('');
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -291,6 +292,7 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
           active_connectors: enabledConns,
         },
         {
+          onToolCall: (tool) => setActiveToolStatus(`Running live tool: ${tool}…`),
           onDelta: (chunk) => setStreamingText((prev) => prev + chunk),
         },
         controller.signal
@@ -323,6 +325,7 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
       abortRef.current = null;
       setSending(false);
       setStreamingText('');
+      setActiveToolStatus('');
     }
   };
 
@@ -523,6 +526,22 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
               <Plus size={14} />
             </button>
           )}
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={async () => {
+              try {
+                await geminiAgentApi.clearMessages(sessionId);
+                setMessages([]);
+                showToast('Cleared conversation history.');
+              } catch (err: any) {
+                showToast(`Could not clear history: ${err?.message || String(err)}`);
+              }
+            }}
+            title="Clear messages in this session"
+          >
+            Clear
+          </button>
           <button
             type="button"
             className="btn btn-sm"
@@ -854,6 +873,39 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
                     </div>
                   </details>
                 )}
+
+                {msg.role === 'assistant' && (
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 4, marginTop: 2 }}>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ fontSize: 10.5, padding: '2px 6px' }}
+                      aria-label="Helpful response"
+                      onClick={() =>
+                        geminiAgentApi
+                          .submitFeedback(sessionId, msg.id, 'up')
+                          .then(() => showToast('Thanks for the feedback.'))
+                          .catch((e) => showToast(e?.message || 'Feedback disabled'))
+                      }
+                    >
+                      👍
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ fontSize: 10.5, padding: '2px 6px' }}
+                      aria-label="Unhelpful response"
+                      onClick={() =>
+                        geminiAgentApi
+                          .submitFeedback(sessionId, msg.id, 'down')
+                          .then(() => showToast('Feedback recorded.'))
+                          .catch((e) => showToast(e?.message || 'Feedback disabled'))
+                      }
+                    >
+                      👎
+                    </button>
+                  </div>
+                )}
               </div>
             ))}
 
@@ -880,7 +932,7 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
           <div className="msg-bubble assistant" style={{ opacity: 0.8 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
               <Sparkles size={14} color="var(--gemini-agent-blue)" />
-              <span>GeminiAgent is reading {bridge.hostApp} + shared cross-app context…</span>
+              <span>{activeToolStatus || `GeminiAgent is reading ${bridge.hostApp} + shared cross-app context…`}</span>
             </div>
           </div>
         )}

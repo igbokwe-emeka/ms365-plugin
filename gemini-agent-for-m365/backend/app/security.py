@@ -23,6 +23,7 @@ import hmac
 import json
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -36,6 +37,7 @@ LOCAL_USER = "local-user"
 _JWKS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _JWKS_TTL_SECONDS = 3600
 _JWKS_FORCED_REFRESH_MIN_SECONDS = 60
+_JWKS_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -90,20 +92,21 @@ def _b64url_decode(segment: str) -> bytes:
 def _fetch_jwks(tenant_id: str, force: bool = False) -> dict[str, Any]:
     """Tenant JWKS with a 1-hour cache. ``force`` refetches early (used on an unknown ``kid`` after key
     rotation) but at most once per ``_JWKS_FORCED_REFRESH_MIN_SECONDS`` so bogus kids cannot hammer Entra.
-    Synchronous: call from a worker thread, never directly on the event loop."""
-    now = time.time()
-    cached = _JWKS_CACHE.get(tenant_id)
-    if cached and (now - cached[0]) < _JWKS_TTL_SECONDS:
-        if not force or (now - cached[0]) < _JWKS_FORCED_REFRESH_MIN_SECONDS:
-            return cached[1]
-    import httpx
+    Thread-safe via ``_JWKS_LOCK``; call from a worker thread, never directly on the event loop."""
+    with _JWKS_LOCK:
+        now = time.time()
+        cached = _JWKS_CACHE.get(tenant_id)
+        if cached and (now - cached[0]) < _JWKS_TTL_SECONDS:
+            if not force or (now - cached[0]) < _JWKS_FORCED_REFRESH_MIN_SECONDS:
+                return cached[1]
+        import httpx
 
-    url = f"https://login.microsoftonline.com/{tenant_id}/discovery/v2.0/keys"
-    resp = httpx.get(url, timeout=10.0)
-    resp.raise_for_status()
-    data = resp.json()
-    _JWKS_CACHE[tenant_id] = (now, data)
-    return data
+        url = f"https://login.microsoftonline.com/{tenant_id}/discovery/v2.0/keys"
+        resp = httpx.get(url, timeout=10.0)
+        resp.raise_for_status()
+        data = resp.json()
+        _JWKS_CACHE[tenant_id] = (time.time(), data)
+        return data
 
 
 def _verify_entra_jwt(token: str, tenant_id: str, client_id: str) -> Principal:
@@ -154,7 +157,8 @@ def _verify_entra_jwt(token: str, tenant_id: str, client_id: str) -> Principal:
 
     aud = claims.get("aud")
     valid_auds = {client_id, f"api://{client_id}"}
-    if aud not in valid_auds:
+    aud_values = {aud} if isinstance(aud, str) else ({str(a) for a in aud} if isinstance(aud, list) else set())
+    if not (aud_values & valid_auds):
         raise HTTPException(status_code=401, detail="Entra ID JWT audience mismatch.")
 
     iss = str(claims.get("iss") or "")

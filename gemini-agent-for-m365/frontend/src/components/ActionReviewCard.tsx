@@ -61,10 +61,18 @@ export const ActionReviewCard: React.FC<ActionReviewCardProps> = ({
     if (action.action_type === 'excel_write_formulas') return 'Approve Formulas & Named Ranges';
     if (action.action_type === 'excel_cross_workbook_sync') return 'Apply Cross-Workbook Transfer';
     if (action.action_type === 'excel_audit_formulas') return 'Highlight Audited Cells';
+    if (action.action_type === 'excel_create_chart') return 'Insert Native Chart';
+    if (action.action_type === 'excel_create_pivot') return 'Create Native PivotTable';
+    if (action.action_type === 'excel_format_range') return 'Apply Formatting';
+    if (action.action_type === 'excel_manage_sheets') return 'Apply Sheet / Row Operation';
     if (action.action_type === 'word_tracked_edit') return 'Apply with Tracked Changes';
     if (action.action_type === 'word_comment_reply') return 'Post Comment Replies';
+    if (action.action_type === 'word_insert_table') return 'Insert Word Table';
     if (action.action_type === 'powerpoint_update_slide' || action.action_type === 'powerpoint_add_slide')
       return 'Apply to Presentation';
+    if (action.action_type === 'powerpoint_insert_table') return 'Insert Slide Table';
+    if (action.action_type === 'powerpoint_manage_slides') return 'Apply Slide Operation';
+    if (action.action_type === 'powerpoint_set_notes') return 'Save Speaker Notes';
     if (action.action_type === 'outlook_draft_reply') return 'Open in Draft Compose';
     if (action.action_type === 'outlook_schedule_meeting') return 'Open Draft Invite';
     return 'Apply Edit';
@@ -245,6 +253,65 @@ export const ActionReviewCard: React.FC<ActionReviewCardProps> = ({
           <div style={{ color: 'var(--text-muted)', marginTop: 3, whiteSpace: 'pre-line' }}>
             {String(action.payload?.body || action.payload?.agenda || '').slice(0, 190)}…
           </div>
+        </div>
+      )}
+
+      {/* Structured Object Preview for Charts, Pivots, Tables, Formatting, Sheets & Notes */}
+      {(action.action_type === 'excel_create_chart' ||
+        action.action_type === 'excel_create_pivot' ||
+        action.action_type === 'excel_format_range' ||
+        action.action_type === 'excel_manage_sheets' ||
+        action.action_type === 'word_insert_table' ||
+        action.action_type === 'powerpoint_insert_table' ||
+        action.action_type === 'powerpoint_manage_slides' ||
+        action.action_type === 'powerpoint_set_notes') && (
+        <div
+          style={{
+            padding: '7px 9px',
+            borderRadius: 6,
+            background: 'var(--bg-surface)',
+            border: '1px solid var(--border-subtle)',
+            fontSize: 11,
+            color: 'var(--text-secondary)',
+          }}
+        >
+          {action.action_type === 'excel_create_chart' && (
+            <span>
+              Chart: <strong>{action.payload?.chartType || 'ColumnClustered'}</strong> bound to{' '}
+              <code>
+                &apos;{action.payload?.sheet || 'Active'}&apos;!{action.payload?.sourceRange}
+              </code>
+            </span>
+          )}
+          {action.action_type === 'excel_create_pivot' && (
+            <span>
+              PivotTable <strong>{action.payload?.name || 'Pivot'}</strong> from{' '}
+              <code>{action.payload?.sourceRange}</code> → <code>{action.payload?.destSheet || 'Pivot_Summary'}</code>
+            </span>
+          )}
+          {action.action_type === 'excel_format_range' && (
+            <span>Formatting {(action.payload?.formats || []).length} cell range(s) (values &amp; formulas preserved)</span>
+          )}
+          {action.action_type === 'excel_manage_sheets' && (
+            <span>
+              Operation: <code>{action.payload?.operation}</code> on{' '}
+              <code>{action.payload?.sheet || action.payload?.name}</code>
+            </span>
+          )}
+          {(action.action_type === 'word_insert_table' || action.action_type === 'powerpoint_insert_table') && (
+            <span>
+              Native table: {(action.payload?.rows || []).length} data row(s) ×{' '}
+              {(action.payload?.headers || action.payload?.rows?.[0] || []).length} column(s)
+            </span>
+          )}
+          {action.action_type === 'powerpoint_manage_slides' && (
+            <span>
+              Slide {action.payload?.targetIndex}: <code>{action.payload?.operation}</code>
+            </span>
+          )}
+          {action.action_type === 'powerpoint_set_notes' && (
+            <span>Speaker notes (Slide {action.payload?.targetIndex}): {String(action.payload?.notes || '').slice(0, 140)}</span>
+          )}
         </div>
       )}
 

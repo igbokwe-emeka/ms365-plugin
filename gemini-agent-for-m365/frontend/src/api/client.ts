@@ -141,6 +141,7 @@ export const geminiAgentApi = {
     },
     callbacks: {
       onStatus?: (stage: string) => void;
+      onToolCall?: (tool: string, args: Record<string, any>) => void;
       onDelta?: (text: string) => void;
     },
     signal?: AbortSignal
@@ -181,6 +182,7 @@ export const geminiAgentApi = {
         try {
           const parsed = JSON.parse(dataLine);
           if (evType === 'status') callbacks.onStatus?.(parsed.stage || 'thinking');
+          else if (evType === 'tool_call') callbacks.onToolCall?.(parsed.tool || 'tool', parsed.args || {});
           else if (evType === 'delta') callbacks.onDelta?.(parsed.text || '');
           else if (evType === 'done') finalPayload = parsed;
           else if (evType === 'error') throw new Error(parsed.detail || 'Stream error');
@@ -239,6 +241,12 @@ export const geminiAgentApi = {
       body: JSON.stringify({ enabled }),
     }),
   getAuditLog: () => request<AuditEvent[]>('/api/audit-log'),
+  getAdminPolicy: () => request<Record<string, any>>('/api/admin/policy'),
+  saveAdminPolicy: (policy: Record<string, any>) =>
+    request<Record<string, any>>('/api/admin/policy', {
+      method: 'PUT',
+      body: JSON.stringify(policy),
+    }),
   exportArtifact: async (fmt: 'xlsx' | 'docx' | 'pptx', sessionId: string, title: string, data: Record<string, any>) => {
     const res = await fetch(`${API_BASE}/api/export/${fmt}`, {
       method: 'POST',

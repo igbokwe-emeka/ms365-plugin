@@ -163,6 +163,8 @@ def ensure_session(
     owner_user_id: str = "local-user",
     workbook_fingerprint: str = "",
 ) -> dict[str, Any]:
+    if session_id.startswith("__"):
+        raise ValueError("Reserved session identifier cannot be created as a user session.")
     now = utc_now()
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()

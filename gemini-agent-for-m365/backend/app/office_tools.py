@@ -361,15 +361,41 @@ class ToolExecutionRecorder:
         live_caller: LiveToolCaller | None,
         active_context: OfficeContextSnapshot | None,
         all_snapshots: dict[str, dict[str, Any]],
+        allowed_hosts: set[str] | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.session_id = session_id
         self.live_caller = live_caller
         self.active_context = active_context
         self.all_snapshots = all_snapshots
+        self.allowed_hosts = allowed_hosts
+        self.on_progress = on_progress
         self.cells_read: list[CellReadProvenance] = []
         self.trace: list[dict[str, str]] = []
 
     async def execute(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        target_host = TOOL_HOSTS.get(tool_name)
+        if self.allowed_hosts is not None and target_host and target_host not in self.allowed_hosts:
+            blocked = {
+                "ok": False,
+                "error": f"Cross-app tool '{tool_name}' ({target_host}) is disabled by administrator policy (allow_cross_app=false).",
+            }
+            self.trace.append(
+                {
+                    "stage": f"Tool {len(self.trace) + 1}",
+                    "label": f"{tool_name} (blocked by policy)",
+                    "status": "skipped",
+                    "detail": str(args)[:220],
+                }
+            )
+            return blocked
+
+        if self.on_progress is not None:
+            try:
+                self.on_progress({"stage": "tool_call", "tool": tool_name, "args": args})
+            except Exception:
+                pass
+
         result: dict[str, Any] | None = None
         source = "live_office_ws"
         if self.live_caller is not None:

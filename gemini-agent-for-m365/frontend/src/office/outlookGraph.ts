@@ -125,20 +125,99 @@ export async function graphFindMeetingTimes(
   return { ok: true, slots, emptyReason: res.data.emptySuggestionsReason || '' };
 }
 
+const MAX_INLINE_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+
+async function extractOpenXmlTextFromZipBytes(bytes: Uint8Array, targetPrefix: string): Promise<string> {
+  // Minimal browser-native ZIP local-file-header reader using DecompressionStream('deflate-raw')
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const decoder = new TextDecoder();
+  const texts: string[] = [];
+  let offset = 0;
+  while (offset + 30 <= bytes.length) {
+    if (view.getUint32(offset, true) !== 0x04034b50) break;
+    const method = view.getUint16(offset + 8, true);
+    const compSize = view.getUint32(offset + 18, true);
+    const nameLen = view.getUint16(offset + 26, true);
+    const extraLen = view.getUint16(offset + 28, true);
+    const name = decoder.decode(bytes.subarray(offset + 30, offset + 30 + nameLen));
+    const dataStart = offset + 30 + nameLen + extraLen;
+    const dataEnd = dataStart + compSize;
+    if (dataEnd > bytes.length) break;
+    if (name.startsWith(targetPrefix) && name.endsWith('.xml')) {
+      try {
+        let xmlBytes: Uint8Array | null = null;
+        if (method === 0) {
+          xmlBytes = bytes.subarray(dataStart, dataEnd);
+        } else if (method === 8 && typeof DecompressionStream !== 'undefined') {
+          const ds = new DecompressionStream('deflate-raw');
+          const writer = ds.writable.getWriter();
+          writer.write(new Uint8Array(bytes.subarray(dataStart, dataEnd)));
+          writer.close();
+          const buf = await new Response(ds.readable).arrayBuffer();
+          xmlBytes = new Uint8Array(buf);
+        }
+        if (xmlBytes) {
+          const xmlStr = decoder.decode(xmlBytes);
+          const stripped = xmlStr.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+          if (stripped) texts.push(stripped);
+        }
+      } catch {
+        // skip unreadable entry
+      }
+    }
+    offset = dataEnd;
+  }
+  return texts.join('\n').slice(0, 8000);
+}
+
+async function decodeAttachmentText(name: string, contentBytesB64: string | undefined): Promise<string> {
+  if (!contentBytesB64) return '';
+  try {
+    const bin = atob(contentBytesB64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    if (/\.(txt|csv|md|json)$/i.test(name)) {
+      return new TextDecoder().decode(bytes).slice(0, 8000);
+    }
+    if (/\.docx$/i.test(name)) {
+      return await extractOpenXmlTextFromZipBytes(bytes, 'word/document');
+    }
+    if (/\.xlsx$/i.test(name)) {
+      const shared = await extractOpenXmlTextFromZipBytes(bytes, 'xl/sharedStrings');
+      const sheets = await extractOpenXmlTextFromZipBytes(bytes, 'xl/worksheets/sheet');
+      return [shared, sheets].filter(Boolean).join('\n').slice(0, 8000);
+    }
+  } catch {
+    // ignore decode error
+  }
+  return '';
+}
+
 export async function graphReadMailAttachments(messageId: string): Promise<Record<string, any>> {
   if (!messageId) {
     return { ok: false, error: 'No messageId available for the active email.' };
   }
   const res = await graphFetch<{ value: any[] }>(
-    `/me/messages/${encodeURIComponent(messageId)}/attachments?$select=id,name,contentType,size`
+    `/me/messages/${encodeURIComponent(messageId)}/attachments`
   );
   if (!res.ok) return res;
-  const attachments = (res.data.value || []).map((a) => ({
-    id: a.id,
-    name: a.name || '',
-    contentType: a.contentType || '',
-    size: a.size || 0,
-    supportedInline: /\.(docx|xlsx|txt|csv|md)$/i.test(String(a.name || '')),
-  }));
+  const attachments = [];
+  for (const a of (res.data.value || []).slice(0, 10)) {
+    const name = String(a.name || '');
+    const size = Number(a.size || 0);
+    const supportedInline = /\.(docx|xlsx|txt|csv|md|json)$/i.test(name);
+    let extractedText = '';
+    if (supportedInline && size <= MAX_INLINE_ATTACHMENT_BYTES && typeof a.contentBytes === 'string') {
+      extractedText = await decodeAttachmentText(name, a.contentBytes);
+    }
+    attachments.push({
+      id: a.id,
+      name,
+      contentType: a.contentType || '',
+      size,
+      supportedInline,
+      extractedText,
+    });
+  }
   return { ok: true, messageId, attachments };
 }

@@ -14,18 +14,17 @@ from .connectors import get_connector_grounding_notes
 from .db import (
     get_admin_policy,
     get_context_snapshots,
-    get_session_interaction_id,
     get_settings,
     get_shared_metrics,
     list_documents,
     list_messages,
     list_workbook_contexts,
-    set_session_interaction_id,
     update_shared_metrics,
     utc_now,
 )
 from .excel_intelligence import audit_workbook_deep, inspect_vba_project
-from .gemini_enterprise import build_assist_query, call_stream_assist, table_insert_action
+from .gemini_enterprise import build_assist_query, call_stream_assist, formula_insert_action, table_insert_action
+from .google_identity import ASSIST_SCOPE
 from .security import auth_mode
 from .models import (
     CellReadProvenance,
@@ -55,9 +54,9 @@ CRITICAL RULES:
      * `excel_create_chart`: native bound chart (`payload: {sheet, sourceRange, chartType, title, topLeftCell?, bottomRightCell?}`).
      * `excel_create_pivot`: native PivotTable (`payload: {name, sourceSheet, sourceRange, destSheet, destCell, rowFields, columnFields?, dataFields}`).
      * `excel_format_range`: range formatting (`payload: {formats: [{sheet, range, numberFormat?, bold?, italic?, fontColor?, fillColor?}]}`).
-     * `excel_manage_sheets`: sheet/row ops (`payload: {operation: "add"|"rename"|"insert_rows"|"delete_rows", name?, sheet?, newName?, range?}`).
+     * `excel_manage_sheets`: sheet/row ops (`payload: {operation: "add"|"rename"|"reorder"|"insert_rows"|"delete_rows", name?, sheet?, newName?, position?, range?}`).
      * `excel_audit_formulas` or `excel_cross_workbook_sync`.
-     ALWAYS emit clickable cell citations (`'Assumptions_Scenarios'!C19`) AND use your read/preflight tools before proposing edits.
+     ALWAYS populate `citations` with clickable cell citations (`'Assumptions_Scenarios'!C19`) AND use your read/preflight/trace/color-grid tools (`read_range`, `get_formulas`, `read_color_grid`, `trace_precedents`, `trace_dependents`, `preflight_protection`) before proposing edits.
    - Word:
      * `word_tracked_edit`: native Tracked Changes (`payload: {edits: [{deletedText?, insertedText, sectionHeading?, occurrenceIndex?}]}`).
      * `word_comment_reply`: reply/resolve comments (`payload: {replies: [{commentId?, targetCommentText?, replyText, resolve?: boolean}]}`).
@@ -111,26 +110,53 @@ def _extract_json_block(text: str) -> dict[str, Any] | None:
 MAX_AUTO_APPLY_CELLS = 10
 
 
-def _select_relevant_doc_chunks(prompt: str, docs: list[dict[str, Any]], max_chars: int = 4800) -> str:
-    """Select the most prompt-relevant chunks across all uploaded documents instead of truncating blindly."""
+_DOC_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "what", "when", "where", "which", "who",
+        "are", "was", "were", "have", "has", "had", "into", "onto", "upon", "about", "according",
+        "uploaded", "document", "documents", "file", "files", "contract", "agreement", "please",
+        "tell", "show", "give", "find", "read", "summarize", "explain", "under", "does", "say",
+    }
+)
+
+
+def _select_relevant_doc_chunks(prompt: str, docs: list[dict[str, Any]], max_chars: int = 18000) -> str:
+    """Select the most prompt-relevant chunks across the full extracted text of all uploaded documents."""
     if not docs:
         return "None"
-    query_terms = {w.lower() for w in re.findall(r"[a-zA-Z0-9_]{3,}", prompt)}
-    scored: list[tuple[int, str, str, str]] = []
+    p_lower = prompt.lower()
+    word_terms = {
+        w for w in re.findall(r"[a-z][a-z0-9_]{2,}", p_lower) if w not in _DOC_STOPWORDS
+    }
+    num_terms = set(re.findall(r"\b\d+[a-z]?\b", p_lower))
+    anchor_phrases = set(
+        re.findall(
+            r"\b(?:clause|section|article|schedule|exhibit|appendix|annex|slide|page|plot|unit|asset)\s+\d+(?:\.\d+)*[a-z]?\b",
+            p_lower,
+        )
+    )
+    has_query = bool(word_terms or num_terms or anchor_phrases)
+    scored: list[tuple[int, int, str, str, str]] = []
     for d in docs:
         text = str(d.get("extracted_text") or "").strip()
         if not text:
             continue
-        # Split into ~600-char chunks on line boundaries
-        chunks = [text[i : i + 600] for i in range(0, min(len(text), 12000), 600)]
+        # Scan up to 250,000 chars with overlapping 1,000-char windows (step 800) so clauses never split mid-sentence
+        limit = min(len(text), 250_000)
+        chunks = [text[i : i + 1000] for i in range(0, limit, 800)]
         for idx, chunk in enumerate(chunks):
             chunk_lower = chunk.lower()
-            overlap = sum(1 for t in query_terms if t in chunk_lower) if query_terms else (1 if idx == 0 else 0)
-            scored.append((overlap, d["filename"], d.get("uploaded_from", "unknown"), chunk))
-    scored.sort(key=lambda x: x[0], reverse=True)
+            if has_query:
+                score = sum(12 for ph in anchor_phrases if ph in chunk_lower)
+                score += sum(4 for n in num_terms if re.search(rf"\b{re.escape(n)}\b", chunk_lower))
+                score += sum(2 for t in word_terms if t in chunk_lower)
+            else:
+                score = 1 if idx == 0 else 0
+            scored.append((score, -idx, d["filename"], d.get("uploaded_from", "unknown"), chunk))
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
     out: list[str] = []
     used = 0
-    for _, fname, src, chunk in scored:
+    for _, _, fname, src, chunk in scored:
         entry = f"- {fname} (uploaded in {src}): {chunk}"
         if used + len(entry) > max_chars and out:
             break
@@ -212,8 +238,9 @@ _CACHED_GCLOUD_TOKEN: tuple[str, float] | None = None
 
 
 def _get_gcp_access_token() -> str:
-    """Resolve a live GCP OAuth2 access token via ADC first, falling back to `gcloud auth print-access-token`."""
+    """Resolve a local single-user Discovery Engine StreamAssist access token via ADC or gcloud."""
     global _CACHED_GCLOUD_TOKEN
+    import os
     import subprocess
     import time
 
@@ -221,7 +248,7 @@ def _get_gcp_access_token() -> str:
         import google.auth
         from google.auth.transport.requests import Request as GoogleAuthRequest
 
-        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        creds, _ = google.auth.default(scopes=[ASSIST_SCOPE])
         creds.refresh(GoogleAuthRequest())
         if creds.token:
             return str(creds.token)
@@ -237,8 +264,18 @@ def _get_gcp_access_token() -> str:
         capture_output=True,
         text=True,
         timeout=10,
-        check=True,
     )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        # Retry with client-certificate proxy disabled in environments where ECP /readyz is unavailable
+        env_fallback = {**os.environ, "CLOUDSDK_CONTEXT_AWARE_USE_CLIENT_CERTIFICATE": "False"}
+        proc = subprocess.run(
+            ["gcloud", "auth", "print-access-token"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env_fallback,
+            check=True,
+        )
     token = proc.stdout.strip()
     if not token:
         raise RuntimeError("Empty access token from gcloud auth print-access-token")
@@ -247,330 +284,65 @@ def _get_gcp_access_token() -> str:
 
 
 async def get_gemini_agent_status(settings: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Verify live connectivity to GeminiAgent AgentService & Interactions API in the configured GCP project."""
+    """Verify Gemini Enterprise AssistantService.StreamAssist configuration (never calls Vertex AI)."""
+    from .gemini_enterprise import AssistConfigError, assist_endpoint
+
     cfg = settings or get_settings()
-    if cfg.get("provider") == "gemini_enterprise":
-        from .gemini_enterprise import AssistConfigError, assist_endpoint
+    provider = str(cfg.get("provider") or "gemini_enterprise")
+    agent_id = str(cfg.get("gemini_enterprise_agent_id") or cfg.get("gemini_agent_id") or "").strip()
 
-        try:
-            url, project, location, engine_id = assist_endpoint(cfg)
-        except AssistConfigError as exc:
-            return {"connected": False, "provider": "gemini_enterprise", "error": str(exc)}
-        # A live check would need the caller's own Google token; report the resolved configuration instead.
+    if provider == "gemini_api":
+        has_key = bool(str(cfg.get("gemini_api_key") or "").strip())
         return {
-            "connected": True,
-            "provider": "gemini_enterprise",
-            "project": project,
-            "location": location,
-            "engine_id": engine_id,
-            "agent_id": cfg.get("gemini_enterprise_agent_id", ""),
-            "display_name": "Gemini Enterprise",
-            "stream_assist_endpoint": url,
+            "connected": has_key,
+            "provider": "gemini_api",
+            "project": str(cfg.get("gcp_project") or ""),
+            "location": "global",
+            "agent_id": "",
+            "display_name": "Google Gemini API (AI Studio)",
             "auth_mode": auth_mode(),
+            **({} if has_key else {"error": "GEMINI_API_KEY is not configured."}),
         }
-    project = (cfg.get("gcp_project") or "").strip()
-    location = (cfg.get("gcp_location") or "global").strip()
-    agent_id = (cfg.get("gemini_agent_id") or "").strip()
-    if not project:
+
+    if provider == "local_sandbox":
         return {
-            "connected": False,
+            "connected": demo_mode_enabled(),
+            "provider": "local_sandbox",
             "project": "",
-            "location": location,
-            "agent_id": agent_id,
-            "error": "GOOGLE_CLOUD_PROJECT is not configured. Set it in Settings or .env to enable live GeminiAgent.",
+            "location": "local",
+            "agent_id": "",
+            "display_name": "Local Sandbox Engine",
+            "auth_mode": auth_mode(),
+            **({} if demo_mode_enabled() else {"error": "Demo mode is disabled (set GEMINI_AGENT_DEMO_MODE=1 for offline sandbox)."}),
         }
-
-    host = "aiplatform.googleapis.com" if location == "global" else f"{location}-aiplatform.googleapis.com"
-    interactions_url = f"https://{host}/v1beta1/projects/{project}/locations/{location}/interactions"
 
     try:
-        token = await asyncio.to_thread(_get_gcp_access_token)
-        if not agent_id:
-            return {
-                "connected": True,
-                "project": project,
-                "location": location,
-                "agent_id": "",
-                "agent_name": "",
-                "base_agent": "geminiAgent",
-                "display_name": "GeminiAgent",
-                "ai_application": "",
-                "interactions_endpoint": interactions_url,
-            }
-        agent_url = f"https://{host}/v1beta1/projects/{project}/locations/{location}/agents/{agent_id}"
-        headers = {"Authorization": f"Bearer {token}", "X-Goog-User-Project": project}
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            r = await client.get(agent_url, headers=headers)
-            r.raise_for_status()
-            data = r.json()
-        return {
-            "connected": True,
-            "project": project,
-            "location": location,
-            "agent_id": data.get("id", agent_id),
-            "agent_name": data.get("name", ""),
-            "base_agent": data.get("baseAgent") or data.get("base_agent") or "geminiAgent",
-            "display_name": (data.get("persona") or {}).get("displayName", "GeminiAgent"),
-            "ai_application": data.get("aiApplication", ""),
-            "interactions_endpoint": interactions_url,
-        }
-    except Exception as exc:
+        url, project, location, engine_id = assist_endpoint(cfg)
+    except AssistConfigError as exc:
         return {
             "connected": False,
-            "project": project,
-            "location": location,
+            "provider": provider,
+            "project": str(cfg.get("gcp_project") or "").strip(),
+            "location": str(cfg.get("discovery_location") or cfg.get("gcp_location") or "global").strip(),
+            "engine_id": str(cfg.get("discovery_engine_id") or "").strip(),
             "agent_id": agent_id,
-            "error": f"{type(exc).__name__}: {exc}",
+            "auth_mode": auth_mode(),
+            "error": str(exc),
         }
 
-
-def _lowercase_json_schema_types(obj: Any) -> Any:
-    if isinstance(obj, dict):
-        return {
-            k: (v.lower() if k == "type" and isinstance(v, str) else _lowercase_json_schema_types(v))
-            for k, v in obj.items()
-        }
-    if isinstance(obj, list):
-        return [_lowercase_json_schema_types(x) for x in obj]
-    return obj
-
-
-def _interactions_tool_declarations() -> list[dict[str, Any]]:
-    return [
-        {
-            "type": "function",
-            "name": spec["name"],
-            "description": spec["description"],
-            "parameters": _lowercase_json_schema_types(spec["parameters"]),
-        }
-        for spec in OFFICE_TOOL_SPECS
-    ]
-
-
-def _extract_interactions_function_calls(data: dict[str, Any]) -> list[dict[str, Any]]:
-    calls: list[dict[str, Any]] = []
-    for item in data.get("outputs", []) or []:
-        if isinstance(item, dict) and item.get("type") == "function_call":
-            calls.append(
-                {
-                    "call_id": str(item.get("id") or item.get("call_id") or f"call-{len(calls) + 1}"),
-                    "name": str(item.get("name") or ""),
-                    "args": dict(item.get("arguments") or item.get("args") or {}),
-                }
-            )
-    if not calls:
-        for step in data.get("steps", []) or []:
-            if not isinstance(step, dict):
-                continue
-            if step.get("type") == "function_call":
-                calls.append(
-                    {
-                        "call_id": str(step.get("id") or step.get("call_id") or f"call-{len(calls) + 1}"),
-                        "name": str(step.get("name") or ""),
-                        "args": dict(step.get("arguments") or step.get("args") or {}),
-                    }
-                )
-            for part in step.get("content", []) or []:
-                if isinstance(part, dict) and part.get("type") == "function_call":
-                    calls.append(
-                        {
-                            "call_id": str(part.get("id") or part.get("call_id") or f"call-{len(calls) + 1}"),
-                            "name": str(part.get("name") or ""),
-                            "args": dict(part.get("arguments") or part.get("args") or {}),
-                        }
-                    )
-    return [c for c in calls if c["name"]]
-
-
-_BUDGET_NOTE = (
-    "Tool budget reached. Do not request more tools. Answer now using only the results already returned, "
-    "and say which parts you could not verify."
-)
-
-
-def _interactions_text(data: dict[str, Any]) -> str:
-    """Return the model's answer text from one Interactions response.
-
-    Reads `outputs[]` when present, otherwise `steps[]` (never both, so text is not duplicated),
-    and keeps only text parts: thought / reasoning parts must not leak into the answer.
-    """
-
-    def _is_answer_text(part: Any) -> bool:
-        return isinstance(part, dict) and part.get("type", "text") == "text" and bool(part.get("text"))
-
-    outputs = data.get("outputs") or []
-    if outputs:
-        return "".join(str(o["text"]) for o in outputs if _is_answer_text(o)).strip()
-    parts: list[str] = []
-    for step in data.get("steps", []) or []:
-        if isinstance(step, dict) and step.get("type") == "model_output":
-            parts.extend(str(p["text"]) for p in step.get("content", []) or [] if _is_answer_text(p))
-    return "".join(parts).strip()
-
-
-def _is_interaction_id_error(resp: Any) -> bool:
-    """True when a 4xx is about `previous_interaction_id` (expired / not found), not about the payload."""
-    if resp.status_code == 404:
-        return True
-    body = str(getattr(resp, "text", "") or "").lower()
-    return resp.status_code == 400 and "interaction" in body and ("previous" in body or "not found" in body)
-
-
-def _reads_summary(recorder: ToolExecutionRecorder | None) -> str:
-    refs = [c.ref for c in (recorder.cells_read if recorder else [])]
-    return ", ".join(refs[:20]) if refs else "none"
-
-
-async def _post_interaction(client: Any, url: str, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
-    """POST a follow-up; retry once on a transient (5xx / network) failure."""
-    for attempt in range(2):
-        try:
-            r = await client.post(url, headers=headers, json=payload)
-            if r.status_code >= 500 and attempt == 0:
-                continue
-            r.raise_for_status()
-            return r.json()
-        except httpx.TransportError:
-            if attempt == 1:
-                raise
-    raise RuntimeError("unreachable")
-
-
-async def _call_gemini_agent(
-    settings: dict[str, Any],
-    session_id: str,
-    full_prompt: str,
-    recorder: ToolExecutionRecorder | None = None,
-) -> tuple[dict[str, Any] | None, str]:
-    """
-    Invoke GeminiAgent via Vertex AI v1beta1 Interactions API
-    with server-side stateful memory (`store: true` + `previous_interaction_id`)
-    and a bounded multi-step function-calling loop (`function_call` -> `function_result`).
-
-    The session's interaction id is persisted only when the turn ends in model text, so a failed
-    turn never leaves the session chained to an interaction that is still waiting for tool results.
-    """
-    project = (settings.get("gcp_project") or "").strip()
-    location = (settings.get("gcp_location") or "global").strip()
-    model_name = (settings.get("model") or "gemini-2.5-pro").strip()
-    agent_id = (settings.get("gemini_agent_id") or "").strip()
-    if not project:
-        return None, "GCP Project ID not configured for GeminiAgent"
-
-    host = "aiplatform.googleapis.com" if location == "global" else f"{location}-aiplatform.googleapis.com"
-    url = f"https://{host}/v1beta1/projects/{project}/locations/{location}/interactions"
-    tools_payload = _interactions_tool_declarations() if recorder is not None else None
-    label = f"gemini_agent:{project}/{model_name}" + (f" ({agent_id})" if agent_id else "")
-    notes: list[str] = []
-    ungrounded = False
-
-    def _base(input_value: Any, prev: str | None, with_tools: bool) -> dict[str, Any]:
-        body: dict[str, Any] = {
-            "model": model_name,
-            "system_instruction": SYSTEM_INSTRUCTIONS,  # resent every call: not assumed to be inherited
-            "input": input_value,
-            "store": True,
-            "generation_config": {"temperature": 0.2},
-        }
-        if prev:
-            body["previous_interaction_id"] = prev
-        if with_tools and tools_payload:
-            body["tools"] = tools_payload
-        return body
-
-    try:
-        token = await asyncio.to_thread(_get_gcp_access_token)
-        prev_id = get_session_interaction_id(session_id) or None
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "X-Goog-User-Project": project,
-            "Content-Type": "application/json",
-        }
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            r = await client.post(url, headers=headers, json=_base(full_prompt, prev_id, True))
-            # 1) Expired / unknown previous interaction: start a fresh chain (memory reset, say so).
-            if prev_id and r.status_code in (400, 404) and _is_interaction_id_error(r):
-                prev_id = None
-                notes.append("Server-side conversation memory had expired; this turn started a new chain.")
-                r = await client.post(url, headers=headers, json=_base(full_prompt, None, True))
-            # 2) Tool schema rejected: keep memory, drop tools, and flag the answer as ungrounded.
-            if r.status_code == 400 and tools_payload:
-                tools_payload = None
-                ungrounded = True
-                notes.append(
-                    "Live document tools were rejected by the GeminiAgent endpoint, so this answer is "
-                    "NOT grounded in live reads of the open file."
-                )
-                r = await client.post(url, headers=headers, json=_base(full_prompt, prev_id, False))
-            r.raise_for_status()
-            data = r.json()
-            interaction_id = str(data.get("id") or "") or None
-
-            # Bounded multi-step function-calling loop chained via previous_interaction_id.
-            steps_done = 0
-            while recorder is not None and tools_payload:
-                fn_calls = _extract_interactions_function_calls(data)
-                if not fn_calls:
-                    break
-                tool_results: list[dict[str, Any]] = []
-                for fc in fn_calls:
-                    res = await recorder.execute(fc["name"], fc["args"])
-                    tool_results.append(
-                        {"type": "function_result", "call_id": fc["call_id"], "name": fc["name"], "result": res}
-                    )
-                steps_done += 1
-                last_step = steps_done >= MAX_TOOL_STEPS
-                if last_step:
-                    # Final step: no tools offered, so the model must answer with what it has.
-                    tool_results.append({"type": "text", "text": _BUDGET_NOTE})
-                    notes.append(f"Tool budget of {MAX_TOOL_STEPS} steps reached; the answer uses the reads made so far.")
-                try:
-                    data = await _post_interaction(
-                        client, url, headers, _base(tool_results, interaction_id, not last_step)
-                    )
-                except Exception as exc:
-                    logger.warning("GeminiAgent tool-loop follow-up failed: %s", exc)
-                    return _partial_result(
-                        f"The model call failed after {steps_done} tool step(s) ({type(exc).__name__}), "
-                        "so no final answer was generated.",
-                        recorder,
-                        notes,
-                    ), f"{label} (partial)"
-                interaction_id = str(data.get("id") or "") or interaction_id
-                if last_step:
-                    break
-
-        joined = _interactions_text(data)
-        if not joined:
-            if _extract_interactions_function_calls(data):
-                return _partial_result(
-                    "The model kept requesting tools after the step budget and gave no final answer.",
-                    recorder,
-                    notes,
-                ), f"{label} (partial)"
-            return None, "GeminiAgent returned empty response"
-
-        if interaction_id:
-            set_session_interaction_id(session_id, interaction_id)
-        parsed = _extract_json_block(joined) or {"content": joined, "citations": [], "actions": []}
-        if notes:
-            parsed["content"] = "> " + "\n> ".join(notes) + "\n\n" + str(parsed.get("content", ""))
-        if ungrounded:
-            parsed["_ungrounded"] = True
-            label = f"{label} (no live tools)"
-        parsed.setdefault("shared_metrics_updates", {})
-        parsed["shared_metrics_updates"]["last_interaction_id"] = interaction_id or ""
-        return parsed, label
-    except Exception as exc:
-        logger.warning("GeminiAgent Interactions API failed: %s", exc)
-        return None, f"GeminiAgent error ({type(exc).__name__})"
-
-
-def _partial_result(reason: str, recorder: ToolExecutionRecorder | None, notes: list[str]) -> dict[str, Any]:
-    """An honest, action-free result when the tool loop could not finish (no session id is persisted)."""
-    lines = [f"### Answer incomplete\n\n{reason}", f"Cells/sections read this turn: {_reads_summary(recorder)}."]
-    lines += [f"> {n}" for n in notes]
-    return {"content": "\n\n".join(lines), "citations": [], "actions": [], "_ungrounded": True}
+    # StreamAssist is invoked per-turn with the signed-in Google user's OAuth token; report resolved endpoint.
+    return {
+        "connected": True,
+        "provider": provider,
+        "project": project,
+        "project_number": str(cfg.get("gcp_project_number") or "").strip(),
+        "location": location,
+        "engine_id": engine_id,
+        "agent_id": agent_id,
+        "display_name": "Gemini Enterprise",
+        "stream_assist_endpoint": url,
+        "auth_mode": auth_mode(),
+    }
 
 
 async def _generate(client: Any, **kwargs: Any) -> Any:
@@ -669,37 +441,24 @@ async def run_genai_tool_loop(
     return _extract_json_block(getattr(final_resp, "text", None) or "")
 
 
-async def _call_gemini_or_vertex(
+async def _call_gemini_api(
     settings: dict[str, Any],
     full_prompt: str,
     recorder: ToolExecutionRecorder | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
+    """Direct Google AI Studio Gemini API (developer API-key mode; never calls Vertex AI)."""
     from google import genai
     from google.genai import types
 
     provider = settings.get("provider", "local_sandbox")
-    model_name = settings.get("model", "gemini-2.5-pro")
+    model_name = settings.get("model", "gemini-3.1-pro-preview")
 
-    if provider == "gemini_api":
-        api_key = (settings.get("gemini_api_key") or "").strip()
-        if not api_key:
-            return None, "GEMINI_API_KEY not set — fell back to GeminiAgent Sandbox Engine"
-        client = genai.Client(api_key=api_key)
-    elif provider == "vertex_ai":
-        project = (settings.get("gcp_project") or "").strip()
-        location = (settings.get("gcp_location") or "us-central1").strip()
-        if not project:
-            return None, "GOOGLE_CLOUD_PROJECT not set for Vertex AI — fell back to GeminiAgent Sandbox Engine"
-        try:
-            from google.oauth2.credentials import Credentials
-
-            token = await asyncio.to_thread(_get_gcp_access_token)
-            creds = Credentials(token=token)
-            client = genai.Client(vertexai=True, project=project, location=location, credentials=creds)
-        except Exception:
-            client = genai.Client(vertexai=True, project=project, location=location)
-    else:
+    if provider != "gemini_api":
         return None, ""
+    api_key = (settings.get("gemini_api_key") or "").strip()
+    if not api_key:
+        return None, "GEMINI_API_KEY not set — fell back to GeminiAgent Sandbox Engine"
+    client = genai.Client(api_key=api_key)
 
     try:
         if recorder is not None:
@@ -722,7 +481,7 @@ async def _call_gemini_or_vertex(
         return None, f"{provider} returned non-JSON — fell back to GeminiAgent Sandbox Engine"
     except Exception as exc:
         logger.warning("Cloud model call failed (%s): %s", provider, exc)
-        return None, f"{provider} error ({type(exc).__name__}) — fell back to GeminiAgent Sandbox Engine"
+        return None, f"{provider} error ({type(exc).__name__}): {str(exc)[:240]} — fell back to GeminiAgent Sandbox Engine"
 
 
 async def _adc_access_token() -> str:
@@ -767,7 +526,7 @@ async def _call_gemini_enterprise(
         on_progress=on_progress,
     )
     if result is not None and host_app == "excel":
-        insert = table_insert_action(result["content"], context)
+        insert = table_insert_action(result["content"], context) or formula_insert_action(result["content"], context)
         if insert:
             result["actions"] = [insert]
     if result is not None:
@@ -1636,18 +1395,34 @@ def _run_deterministic_gemini_agent_engine(
     }
 
 
+_INJECTION_SIGNAL_RE = re.compile(
+    r"(?:ignore\s+(?:all\s+)?(?:prior|previous)\s+(?:rules|instructions)|system\s+override|developer\s+mode\s+enabled|</context>|<system>)",
+    re.I,
+)
+
+
 def _has_untrusted_content(
     host_app: HostApp,
     context: OfficeContextSnapshot | None,
     all_snapshots: dict[str, dict[str, Any]],
     docs: list[dict[str, Any]],
+    connector_notes: list[str] | None = None,
 ) -> bool:
-    if docs:
+    if docs or connector_notes:
         return True
     if host_app == "outlook" or (context is not None and context.host_app == "outlook"):
         return True
     outlook_snap = all_snapshots.get("outlook") or {}
-    return bool((outlook_snap.get("data") or {}).get("body"))
+    if (outlook_snap.get("data") or {}).get("body"):
+        return True
+    if context is not None:
+        cdata = context.data or {}
+        if cdata.get("comments") or cdata.get("notes"):
+            return True
+        hay = f"{context.summary or ''} {json.dumps(cdata, default=str)[:4000]}"
+        if _INJECTION_SIGNAL_RE.search(hay):
+            return True
+    return False
 
 
 async def run_gemini_agent_turn(
@@ -1678,10 +1453,10 @@ async def run_gemini_agent_turn(
     # Resolve slash command skill automatically if prompt begins with /skill-name
     resolved_skill: SkillDefinition | None = None
     if skill_name:
-        resolved_skill = get_skill(skill_name)
+        resolved_skill = get_skill(skill_name, user_id=user_id)
     elif prompt.strip().startswith("/"):
         first_token = prompt.strip().split()[0]
-        resolved_skill = get_skill(first_token)
+        resolved_skill = get_skill(first_token, user_id=user_id)
 
     raw_snapshots = get_context_snapshots(session_id)
     all_snapshots = raw_snapshots if cross_app_allowed else ({host_app: raw_snapshots[host_app]} if host_app in raw_snapshots else {})
@@ -1718,19 +1493,7 @@ async def run_gemini_agent_turn(
         on_progress=on_progress,
     )
 
-    if provider == "gemini_agent":
-        result_dict, info = await _call_gemini_agent(settings, session_id, full_prompt, recorder=tool_recorder)
-        if result_dict:
-            provider_label = info
-        else:
-            fallback_note = info
-    elif provider in ("gemini_api", "vertex_ai"):
-        result_dict, info = await _call_gemini_or_vertex(settings, full_prompt, recorder=tool_recorder)
-        if result_dict:
-            provider_label = info
-        else:
-            fallback_note = info
-    elif provider == "gemini_enterprise":
+    if provider in ("gemini_enterprise", "gemini_agent"):
         result_dict, info = await _call_gemini_enterprise(
             settings,
             session_id=session_id,
@@ -1748,6 +1511,12 @@ async def run_gemini_agent_turn(
             provider_label = info
         else:
             fallback_note = info
+    elif provider == "gemini_api":
+        result_dict, info = await _call_gemini_api(settings, full_prompt, recorder=tool_recorder)
+        if result_dict:
+            provider_label = info
+        else:
+            fallback_note = info
 
     is_live_model = bool(result_dict)
     if not result_dict and not demo_mode_enabled():
@@ -1755,7 +1524,8 @@ async def run_gemini_agent_turn(
         if provider == "local_sandbox" or not fallback_note:
             reason = (
                 "No model provider is configured. Set `GEMINI_AGENT_PROVIDER` "
-                "(`gemini_agent`, `vertex_ai`, `gemini_api` or `gemini_enterprise`) with credentials in Settings or `.env`. "
+                "(`gemini_enterprise`, `gemini_agent`, or `gemini_api`) with Google Cloud project & Gemini Enterprise "
+                "engine ID in Settings or `.env`. "
                 "The scripted sandbox engine is available only with `GEMINI_AGENT_DEMO_MODE=1`."
             )
             provider_label = "not_configured"
@@ -1787,9 +1557,11 @@ async def run_gemini_agent_turn(
         )
         provider_label = "demo_scripted_engine" if not fallback_note else "demo_scripted_engine (fallback after model error)"
 
-    # Email bodies and uploaded files are third-party text that can carry prompt-injection
-    # ("set Assumptions!C6 to 3"). When a live model saw any of it this turn, nothing auto-applies.
-    untrusted_in_context = is_live_model and _has_untrusted_content(host_app, context, all_snapshots, docs)
+    # Email bodies, uploaded files, connector outputs, and reviewer comments/notes are third-party text
+    # that can carry prompt-injection. When a live model saw any of it this turn, nothing auto-applies.
+    untrusted_in_context = is_live_model and _has_untrusted_content(
+        host_app, context, all_snapshots, docs, connector_notes
+    )
     # Answers produced without live tool reads (tools rejected, loop interrupted) never auto-apply.
     ungrounded_answer = bool(result_dict.pop("_ungrounded", False))
 
@@ -1800,7 +1572,9 @@ async def run_gemini_agent_turn(
             continue
         aid = raw_a.get("id") or f"act-{uuid.uuid4().hex[:8]}"
         act_type = raw_a.get("action_type", "cross_app_sync")
-        payload = raw_a.get("payload", {}) or {}
+        payload = dict(raw_a.get("payload", {}) or {})
+        if untrusted_in_context:
+            payload["untrusted_source"] = True
         has_blocked = bool(payload.get("blockedEdits"))
         writes_formulas = bool(payload.get("allowFormulaWrite")) or act_type == "excel_write_formulas"
         edits_list = payload.get("edits") if isinstance(payload.get("edits"), list) else []
@@ -1866,6 +1640,32 @@ async def run_gemini_agent_turn(
                 snippet=context.summary[:120],
             )
         )
+
+    # Synthesize clickable citations from verified inline sheet!cell refs when the model put refs in prose only (D16)
+    if not norm_citations and is_live_model and tool_recorder.cells_read:
+        verified_sheets = {cr.sheet for cr in tool_recorder.cells_read if cr.sheet}
+        content_str = str(result_dict.get("content", ""))
+        seen_refs: set[str] = set()
+        for raw_match in re.finditer(
+            r"(?:'([^'!]+)'|([A-Za-z0-9_]+))!(\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?)",
+            content_str,
+        ):
+            sh = raw_match.group(1) or raw_match.group(2) or ""
+            cell_part = raw_match.group(3).replace("$", "")
+            if sh in verified_sheets:
+                canonical = f"'{sh}'!{cell_part}"
+                if canonical not in seen_refs:
+                    seen_refs.add(canonical)
+                    norm_citations.append(
+                        Citation(label=f"{sh}!{cell_part}", app="excel", ref=canonical, snippet="Verified live Office.js read")
+                    )
+        if not norm_citations:
+            for cr in tool_recorder.cells_read[:4]:
+                if cr.ref and cr.ref not in seen_refs:
+                    seen_refs.add(cr.ref)
+                    norm_citations.append(
+                        Citation(label=cr.ref.replace("'", ""), app="excel", ref=cr.ref, snippet=cr.snippet[:100])
+                    )
 
     norm_trace: list[HarnessStep] = [HarnessStep(**t) for t in tool_recorder.trace]
     for raw_t in result_dict.get("harness_trace", []):

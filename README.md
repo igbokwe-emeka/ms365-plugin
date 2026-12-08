@@ -12,25 +12,26 @@ It includes an interactive **4-App Browser Simulator** (`GEMINI_AGENT_DEMO_MODE=
 
 | Document | Audience | What You Will Learn |
 | :--- | :--- | :--- |
-| **[User Guide](docs/USER_GUIDE.md)** | End Users, Analysts, M365 Admins | Quick start, 4-app simulator, sideloading into Excel/Word/PowerPoint/Outlook, cloud provider setup, app-by-app workflows, skills, privacy/ACL controls, and troubleshooting. |
-| **[Architecture Guide & Claude Comparison](docs/ARCHITECTURE.md)** | Architects, Engineering Leads, Evaluators | System architecture diagrams, cross-app stateful sync, Office.js bridge, deterministic Excel intelligence, ZDR/ACL security model, and a detailed feature-by-feature comparison to **Claude for Microsoft 365**. |
-| **[Implementation Details Guide](docs/IMPLEMENTATION_DETAILS.md)** | Software Engineers, Code Reviewers | Complete module map, REST/WebSocket API reference, SQLite schema, structured JSON action protocol, Office.js adapter internals, OpenXML export pipeline, testing pyramid, and production deployment checklist. |
-| **[Excel Enterprise Test Plan](gemini-agent-for-m365/docs/EXCEL_TEST_PLAN.md)** | QA Engineers, Financial Modeling Leads | 15 institutional financial modeling & governance requirements, test fixtures, and automated verification matrices. |
+| **[User Guide](docs/USER_GUIDE.md)** | End Users, Analysts, M365 Admins | Quick start, 4-app simulator, sideloading into Excel/Word/PowerPoint/Outlook, Gemini Enterprise Google Sign-In & cloud provider setup, app-by-app workflows, personal/org skills, ZDR/ACL controls, and troubleshooting. |
+| **[Architecture Guide & Claude Comparison](docs/ARCHITECTURE.md)** | Architects, Engineering Leads, Evaluators | System architecture diagrams, SSE + WebSocket live tool loop, Gemini Enterprise `StreamAssist`, Office.js + Microsoft Graph bridge, deterministic Excel intelligence, 5-mode auth & ZDR model, and comparison to **Claude for Microsoft 365**. |
+| **[Implementation Details Guide](docs/IMPLEMENTATION_DETAILS.md)** | Software Engineers, Code Reviewers | Complete module map, REST/SSE/WebSocket API reference, SQLite & Fernet schema, 16 live Office.js/Graph tools, 19 structured `ProposedAction` types, OpenXML export pipeline, and production deployment checklist. |
+| **[Production Readiness & CBRE Test Plan](docs/PRODUCTION_READINESS_AND_CBRE_TEST_PLAN.md)** | QA, Security, CBRE Advisory Leads | Complete 7-level production readiness test plan (`TC-*`, `NFT-*`, `EV-*`, `RG-*`, `G1`–`G10`) plus CBRE's 15 requirements (`TC-CBRE-01`–`15`) and 7 presenter workflows (`E2E-CBRE-01`–`07`). |
+| **[Excel Enterprise Test Plan](gemini-agent-for-m365/docs/EXCEL_TEST_PLAN.md)** | Financial Modeling Leads, Spreadsheet QA | Deep 65-case Excel verification matrix (`Suites A–L`, `PERF-01`–`07`) mapped to CBRE Advisory workflows. |
 
 ---
 
 ## Key Capabilities
 
-- **One Shared Conversation Across All 4 M365 Apps:** Start a sensitivity analysis in Excel, switch to PowerPoint to update the executive deck, redline the Investment Committee memo in Word, and draft a stakeholder email in Outlook — all synced in real time via WebSockets and stateful server memory (`previous_interaction_id`).
-- **Reviewable, Non-Destructive Edits by Default:**
-  - **Excel:** Highlighted cell diffs, clickable cell citations (`'Assumptions_Scenarios'!E19`), explicit `cells_read` provenance, strict formula preservation, and hard enforcement of password-protected / locked sheets.
-  - **Word:** Native **Tracked Changes** preserving document heading styles and numbering, plus inline reviewer comment replies.
-  - **PowerPoint:** Slide previews preserving corporate Slide Master layouts, ≤ 5-bullet density guardrails, native editable tables/KPIs, and Speaker Notes.
-  - **Outlook:** **Draft-Only** compose safety (`draftOnly: true`) — GeminiAgent never auto-sends emails or meeting invites.
-- **Deterministic Excel Intelligence Engine:** Beyond pure LLM reasoning, the backend includes a deterministic `openpyxl`/OpenXML engine for deep formula auditing, circular-reference and VBA inspection, color-coded/shifted template parsing, 200-tab bulk operations, and multi-workbook reconciliation.
-- **Portable `SKILL.md` Registry:** Pre-loaded with reusable cross-app slash commands (`/cre-underwriting-audit`, `/cre-ic-memo-redline`, `/cre-steerco-deck`, `/executive-inbox-triage`, `/m365-cross-app-briefing`), plus UI and API support for custom team skills.
-- **Honest Demo vs. Live Mode:** Scripted demo responses and placeholder connector notes run **only** when `GEMINI_AGENT_DEMO_MODE=1` is set (`npm run dev`). In live Office mode (`npm run dev:https`), missing credentials or failed cloud calls return an explicit `"No answer generated"` error with zero fabricated edits, provenance, or QA badges.
-- **Authentication & Access Control (`security.py`):** Supports **Bearer Token** auth (`GEMINI_AGENT_API_TOKENS=token:user[:admin]`), **Trusted Header** proxy auth (`GEMINI_AGENT_TRUST_USER_HEADER=1`), or **Local Single-User** mode. Enforces admin-only settings/connectors/skills, full 128-bit session IDs, named-collaborator Team ACLs (rejecting `*` wildcards), and ACL checks on export, audit log, and WebSockets.
+- **One Shared Conversation Across All 4 M365 Apps:** Start an underwriting sensitivity in Excel, switch to PowerPoint to update the executive deck, redline the Investment Committee memo in Word, and stage a stakeholder reply in Outlook — synced in real time via WebSockets, SSE streaming (`/chat/stream` + instant **Stop**), and stateful server memory (`previous_interaction_id` / `StreamAssist` sessions).
+- **16 Live Office.js & Browser-Side Microsoft Graph Read Tools:** Bounded multi-step tool loop (`MAX_TOOL_STEPS = 12`) executing live inside the active task pane (`list_sheets`, `read_range`, `get_formulas`, `preflight_protection`, `search_workbook`, `list_named_ranges_and_tables`, `trace_precedents`, `trace_dependents`, `read_color_grid`, `read_slide`, `read_doc_section`, `read_mail_item`, `search_mailbox`, `read_mail_thread`, `find_meeting_times`, `read_mail_attachments`).
+- **Reviewable, Non-Destructive Edits & 1-Click Revert Across Hosts:**
+  - **Excel:** Highlighted cell diffs with per-cell checkboxes, clickable citations (`'Assumptions_Scenarios'!E19`), verified `cells_read` provenance, Named-Range formula authoring, native Charts & PivotTables, formatting, sheet/row operations (`add`, `rename`, `reorder`, `insert_rows`, `delete_rows`), strict sheet/cell protection & inline Data Validation enforcement, and full **Revert** across cells, formulas, formatting, charts, pivots, and sheets.
+  - **Word:** Native **Tracked Changes** (`Word.ChangeTrackingMode.trackAll`, refusing untracked body edits if `WordApi 1.4` is absent), >255-char passage matching, native table insertion, reviewer comment replies, and **Revert**.
+  - **PowerPoint:** Slide Master placeholder population (`PowerPointApi 1.8`), >15-slide reading (including native `Table` cells and Speaker Notes), native table insertion, slide delete/move, Speaker Notes editing, and **Revert**.
+  - **Outlook:** Browser-side Microsoft Graph (`Mail.ReadWrite`, `Calendars.Read` — tokens stay in the browser; `Mail.Send` is never requested) + **Draft-Only** compose safety (`draftOnly: true`).
+- **Deterministic Excel Intelligence Engine (`excel_intelligence.py`):** Pairs LLM reasoning with deterministic `openpyxl`/ZIP inspection for sheet/cell protection pre-flight, deep formula/error sweeps, 200-unit RGB colour-coded construction programmes, static `.xlsm` `vbaProject.bin` inspection & 60-plot circular-macro modernisation, 200-tab selective bulk planning, and messy tenancy schedule mapping.
+- **Portable Personal & Org `SKILL.md` Registry:** Ships 5 immutable governed skills (`/cre-underwriting-audit`, `/cre-ic-memo-redline`, `/cre-steerco-deck`, `/executive-inbox-triage`, `/m365-cross-app-briefing`), plus per-user **Personal Skills (`scope="personal"`)** for every analyst and admin-governed **Org Skills (`scope="org"`)**.
+- **5 Enterprise Authentication Modes & True ZDR (`security.py`, `google_identity.py`, `db.py`):** Supports **Google Identity OAuth 2.0 + PKCE** (calling **Gemini Enterprise `StreamAssist`** as the signed-in Google Workspace user), **Microsoft Entra ID RS256 JWKS SSO**, **Bearer Tokens**, **Trusted Header**, and **Local Single-User** (with non-loopback bind refusal), plus functional **Zero Data Retention** (`zero_data_retention: true` purges SQLite content & sets `"store": false`), WebSocket `Origin` validation, OpenXML zip-bomb protection, and untrusted prompt-injection warnings.
 
 ---
 
@@ -62,7 +63,7 @@ Copy `gemini-agent-for-m365/.env.example` to `gemini-agent-for-m365/.env` and se
 
 ```bash
 cp gemini-agent-for-m365/.env.example gemini-agent-for-m365/.env
-# Edit .env to set GOOGLE_CLOUD_PROJECT (for GeminiAgent / Vertex AI) or GEMINI_API_KEY
+# Edit .env to set GOOGLE_CLOUD_PROJECT + DISCOVERY_ENGINE_ID (+ Google OAuth client for StreamAssist)
 ```
 
 ### 4. (Optional) Sideload into Live Microsoft Excel / Word / PowerPoint / Outlook
@@ -84,13 +85,13 @@ See the **[User Guide](docs/USER_GUIDE.md)** for full Windows, macOS, Office for
 | Dimension | Claude for Microsoft 365 | GeminiAgent for Microsoft 365 |
 | :--- | :--- | :--- |
 | **Supported M365 Apps** | Excel, PowerPoint, Word, Outlook (beta/staged) | Unified Office.js add-in for **Excel, PowerPoint, Word, & Outlook** + 4-App Browser Simulator |
-| **Cross-App Memory** | Shared session across Office apps | Real-time WebSocket `SessionHub` + SQLite shared metrics + Vertex AI stateful `previous_interaction_id` |
+| **Cross-App Memory** | Shared session across Office apps | Real-time WebSocket `SessionHub` + SQLite shared metrics + Gemini Enterprise `StreamAssist` `sessionInfo.session` |
 | **Excel Safety & Auditing** | Cell citations, formula explanations, step-by-step review | Clickable cell citations + **`cells_read` provenance** + **deterministic `openpyxl` formula/protection/VBA/color-coding engine** + hard block on locked/protected cells |
 | **Word Editing** | Inline edits & Tracked Changes | Native **Tracked Changes** + style/numbering preservation + inline comment replies |
 | **PowerPoint Editing** | Native slide edits & templates | Slide Master preservation + native editable tables/KPIs + ≤ 5-bullet density guardrails + Speaker Notes |
 | **Outlook Safety** | Draft replies & inbox triage | Inbox triage + calendar free/busy conflict checks + strict **Draft-Only** compose (`draftOnly: true`) |
 | **Reusable Workflows** | Custom prompts / Cowork skills | Portable, Git-versionable **`SKILL.md`** registry with slash commands + custom team skill CRUD |
-| **Cloud & Data Residency** | Anthropic API / AWS Bedrock / Vertex AI / Foundry | **Google Cloud Native** (Vertex AI stateful Interactions API, ADC, ZDR, GCP VPC/IAM) + Gemini API + offline **Local Sandbox** |
+| **Cloud & Data Residency** | Managed SaaS / Multi-Cloud | **Gemini Enterprise (`AssistantService.StreamAssist`)** called as the signed-in Google Workspace user (`discoveryengine.assist.readwrite`) + ZDR + offline **Local Sandbox** |
 | **Privacy & Team Sharing** | Workspace / org controls | **Private-by-default** sessions & recurring model memory with explicit owner-managed Team ACLs + full Audit Log |
 
 For an in-depth architectural and capability comparison, read **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
@@ -105,7 +106,8 @@ For an in-depth architectural and capability comparison, read **[docs/ARCHITECTU
 ├── docs/
 │   ├── USER_GUIDE.md                                  # End-user & admin guide
 │   ├── ARCHITECTURE.md                                # Architecture & Claude M365 comparison
-│   └── IMPLEMENTATION_DETAILS.md                      # Developer & code review reference
+│   ├── IMPLEMENTATION_DETAILS.md                      # Developer & code review reference
+│   └── PRODUCTION_READINESS_AND_CBRE_TEST_PLAN.md     # 7-level production readiness & CBRE test plan
 ├── CBRE_Institutional_CRE_Underwriting_Model.xlsm     # Sample institutional Excel model
 ├── CBRE_Claude_to_GeminiAgent_Capability_Mapping.pptx # Sample executive capability deck
 └── gemini-agent-for-m365/                             # Application root
@@ -140,6 +142,9 @@ npm run build:frontend
 
 # Run Playwright E2E UI & Office.js adapter tests
 npm run test:e2e
+
+# Build production M365 Admin Center manifests (zero localhost URLs)
+GEMINI_AGENT_PUBLIC_URL=https://m365.example.com npm run build:manifests
 
 # (Optional) Run live Google Cloud GeminiAgent integration tests
 GOOGLE_CLOUD_PROJECT=<your-project> npm run test:live

@@ -136,6 +136,18 @@ def init_db() -> None:
                 metadata_json TEXT NOT NULL DEFAULT '{}',
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS user_skills (
+                owner_user_id TEXT NOT NULL,
+                slug TEXT NOT NULL,
+                title TEXT NOT NULL,
+                category TEXT NOT NULL,
+                apps_json TEXT NOT NULL DEFAULT '["excel","powerpoint","word","outlook"]',
+                description TEXT NOT NULL DEFAULT '',
+                instructions TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (owner_user_id, slug)
+            );
             """
         )
         # Idempotent schema migrations for pre-existing local SQLite databases
@@ -167,6 +179,8 @@ def get_assist_session(session_id: str, user_id: str) -> str:
 
 
 def set_assist_session(session_id: str, user_id: str, assist_session: str) -> None:
+    if zero_data_retention_enabled():
+        return
     with get_conn() as conn:
         conn.execute(
             """
@@ -178,6 +192,8 @@ def set_assist_session(session_id: str, user_id: str, assist_session: str) -> No
 
 
 def set_session_interaction_id(session_id: str, interaction_id: str) -> None:
+    if zero_data_retention_enabled():
+        return
     with get_conn() as conn:
         conn.execute(
             "UPDATE sessions SET last_interaction_id = ?, updated_at = ? WHERE id = ?",
@@ -355,6 +371,8 @@ def update_shared_metrics(session_id: str, updates: dict[str, Any]) -> dict[str,
 
 
 def save_message(msg: dict[str, Any]) -> None:
+    if zero_data_retention_enabled():
+        return
     now = msg.get("created_at") or utc_now()
     with get_conn() as conn:
         conn.execute(
@@ -439,6 +457,8 @@ def update_action_status(session_id: str, action_id: str, new_status: str) -> di
 
 
 def upsert_context_snapshot(session_id: str, snapshot: dict[str, Any]) -> None:
+    if zero_data_retention_enabled():
+        return
     now = utc_now()
     with get_conn() as conn:
         conn.execute(
@@ -614,6 +634,8 @@ def get_context_snapshots(session_id: str) -> dict[str, dict[str, Any]]:
 
 
 def save_document(doc: dict[str, Any]) -> None:
+    if zero_data_retention_enabled():
+        return
     with get_conn() as conn:
         conn.execute(
             """
@@ -636,6 +658,15 @@ def save_document(doc: dict[str, Any]) -> None:
         )
 
 
+def delete_session_documents(session_id: str, doc_id: str | None = None) -> int:
+    with get_conn() as conn:
+        if doc_id:
+            cur = conn.execute("DELETE FROM documents WHERE session_id = ? AND id = ?", (session_id, doc_id))
+        else:
+            cur = conn.execute("DELETE FROM documents WHERE session_id = ?", (session_id,))
+        return int(cur.rowcount or 0)
+
+
 def list_documents(session_id: str) -> list[dict[str, Any]]:
     with get_conn() as conn:
         rows = conn.execute(
@@ -645,25 +676,108 @@ def list_documents(session_id: str) -> list[dict[str, Any]]:
         return [dict(r) for r in rows]
 
 
+def zero_data_retention_enabled() -> bool:
+    return bool(get_settings().get("zero_data_retention", False))
+
+
+_ALLOWED_PROVIDERS = {"gemini_enterprise", "gemini_agent", "gemini_api", "local_sandbox"}
+
+
 def get_settings() -> dict[str, Any]:
     merged = dict(DEFAULT_SETTINGS)
     with get_conn() as conn:
         row = conn.execute("SELECT value_json FROM kv_settings WHERE key = 'provider_settings'").fetchone()
         if row:
             merged.update(json.loads(row["value_json"]))
+    if merged.get("provider") not in _ALLOWED_PROVIDERS:
+        merged["provider"] = "gemini_enterprise"
     return merged
 
 
 def save_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(settings)
+    if normalized.get("provider") not in _ALLOWED_PROVIDERS:
+        normalized["provider"] = "gemini_enterprise"
     with get_conn() as conn:
         conn.execute(
             """
             INSERT INTO kv_settings (key, value_json) VALUES ('provider_settings', ?)
             ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json
             """,
-            (json.dumps(settings),),
+            (json.dumps(normalized),),
         )
-    return settings
+        if normalized.get("zero_data_retention"):
+            conn.execute("DELETE FROM messages")
+            conn.execute("DELETE FROM context_snapshots")
+            conn.execute("DELETE FROM workbook_contexts")
+            conn.execute("DELETE FROM documents")
+            conn.execute("DELETE FROM assist_sessions")
+            conn.execute("UPDATE sessions SET last_interaction_id = ''")
+    return normalized
+
+
+def upsert_user_skill(
+    owner_user_id: str,
+    slug: str,
+    title: str,
+    category: str,
+    apps: list[str],
+    description: str,
+    instructions: str,
+) -> dict[str, Any]:
+    now = utc_now()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO user_skills (owner_user_id, slug, title, category, apps_json, description, instructions, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(owner_user_id, slug) DO UPDATE SET
+                title=excluded.title,
+                category=excluded.category,
+                apps_json=excluded.apps_json,
+                description=excluded.description,
+                instructions=excluded.instructions,
+                updated_at=excluded.updated_at
+            """,
+            (owner_user_id, slug, title, category, json.dumps(apps), description, instructions, now),
+        )
+    return {
+        "owner_user_id": owner_user_id,
+        "slug": slug,
+        "title": title,
+        "category": category,
+        "apps": apps,
+        "description": description,
+        "instructions": instructions,
+        "updated_at": now,
+    }
+
+
+def list_user_skills(owner_user_id: str) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM user_skills WHERE owner_user_id = ? ORDER BY slug ASC",
+            (owner_user_id,),
+        ).fetchall()
+        return [
+            {
+                "owner_user_id": r["owner_user_id"],
+                "slug": r["slug"],
+                "title": r["title"],
+                "category": r["category"],
+                "apps": json.loads(r["apps_json"]),
+                "description": r["description"],
+                "instructions": r["instructions"],
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]
+
+
+def delete_user_skill(owner_user_id: str, slug: str) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM user_skills WHERE owner_user_id = ? AND slug = ?", (owner_user_id, slug))
+        return int(cur.rowcount or 0) > 0
 
 
 def get_connector_overrides() -> dict[str, bool]:
@@ -803,6 +917,7 @@ def purge_expired_records(retention_days: int = 30, audit_retention_days: int = 
             ("context_snapshots_deleted", "context_snapshots", "updated_at"),
             ("workbook_contexts_deleted", "workbook_contexts", "updated_at"),
             ("model_memory_deleted", "model_memory", "created_at"),
+            ("assist_sessions_deleted", "assist_sessions", "updated_at"),
         ):
             stats[key] = int(conn.execute(f"DELETE FROM {table} WHERE {column} < ?", (cutoff,)).rowcount or 0)
         stats["audit_events_deleted"] = int(

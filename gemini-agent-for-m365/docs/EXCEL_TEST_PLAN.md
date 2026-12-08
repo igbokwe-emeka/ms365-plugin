@@ -7,27 +7,29 @@
 
 ## 1. Executive Summary & Product Team Readout
 
-This test plan directly maps to the **CBRE Customer Requirements Spec (Dec 3, 2026)** and audits readiness against the current [gemini-agent-for-m365](../README.md) implementation and the live [CBRE_Institutional_CRE_Underwriting_Model.xlsm](../../CBRE_Institutional_CRE_Underwriting_Model.xlsm) fixture (11 sheets, 7,021 live formulas, embedded `xl/vbaProject.bin`).
+This test plan maps directly to the **CBRE Customer Requirements Spec** and audits readiness against the current [gemini-agent-for-m365](../README.md) implementation and the live [CBRE_Institutional_CRE_Underwriting_Model.xlsm](../../CBRE_Institutional_CRE_Underwriting_Model.xlsm) fixture (11 sheets, 7,021 live formulas, embedded `xl/vbaProject.bin`).
+
+> **Cross-App Production Readiness Companion:** For the full 4-host (`Excel`, `PowerPoint`, `Word`, `Outlook`) 7-level production readiness matrix (`TC-*`, `NFT-*`, `EV-*`, `RG-*`, `G1`–`G10`, and `TC-CBRE-01`–`TC-CBRE-15`), see **[Production Readiness & CBRE Advisory Test Plan](../../docs/PRODUCTION_READINESS_AND_CBRE_TEST_PLAN.md)**.
 
 ### 1.1 Requirements Coverage & Current Codebase Readiness Readout
 
 | Req # | CBRE Requirement | Priority | Claude M365 Parity | Current `gemini-agent-for-m365` Status | Test Suite | Target Gate |
 | :---: | :--- | :---: | :---: | :--- | :---: | :---: |
-| **1** | Run in-place inside Excel; read/write live cells directly | **P0** | Full | **Built (Core)** — `excelAdapter.ts`, `manifest-excel-word-ppt.xml`; needs full-sheet read + formula authoring | Suite A | EAP |
-| **2** | Handle large, multi-sheet, interlinked models (200 tabs / 135 assets) & single-instruction bulk edits | **P0** | Full | **Gap** — `workspace_loader.py` caps at 5 tabs / ~44 rows; needs chunked Office.js batching & calc-mode control | Suite B | EAP → Preview |
-| **3** | Work across 2+ open workbooks (read from one, write to another, pass chat context) | **P0** | Full | **Partial** — WebSocket `SessionHub` in `main.py` exists; needs per-workbook identity & routing in `excelAdapter.ts` | Suite C | Preview |
-| **4** | Interpret cell formatting as data (colour-coded cells with zero values/formulas) | **P1** | Full | **Gap** — `readExcelContext()` does not yet extract `range.format.fill.color` / conditional formatting fills | Suite D | Preview |
-| **5** | Find model errors & explain why outputs moved | **P1** | Full | **Partial** — scans `#REF!`/`#DIV/0!`/etc. in `workspace_loader.py`; needs deep precedent tracing & silent-error checks | Suite E | EAP → Preview |
-| **6** | Understand VBA & convert macro logic into auditable formulas with named references | **P1** | Full | **Gap** — `.xlsm` `xl/vbaProject.bin` present in fixture, not yet parsed/decompiled; `applyExcelAction()` skips formula writes | Suite F | Preview |
-| **7** | Save a prompt as a reusable Skill | **P1** | Full | **Built** — `SkillsModal.tsx` & `POST /api/skills` (`SKILL.md`); needs one-click "Save message as Skill" | Suite G | EAP |
-| **8** | Drag-and-drop external material (emails/attachments, PDFs, Excel, PowerPoint) | **P0** | Full | **Partial** — file drop in `GeminiAgentSidebar.tsx` & `_extract_uploaded_text()`; needs robust PDF table/OCR parser & Outlook `.msg`/`.eml` ingestion | Suite H | EAP → Preview |
-| **9** | Map incoming data to model's existing rules & layout without restating them | **P1** | Full | **Gap** — needs schema/header/validation-rule inference engine before mapping tenancy schedules | Suite H | Preview |
-| **10** | Populate Word & PowerPoint templates from live Excel outputs & draft client deliverables | **P1** | Full | **Built (Core)** — cross-app Word Tracked Changes, PPT Slide Master, Draft-Only Outlook & OpenXML export in `sandbox_bridge.py` | Suite I | EAP → Preview |
-| **11** | Step-by-step approval mode AND automatic mode with easy toggle | **P0** | Full | **Partial** — `require_human_approval` exists in `SettingsModal.tsx`; needs inline sidebar toggle + per-step/per-cell approval | Suite J | EAP |
-| **12** | Show what was read AND changed, down to exact cell | **P0** | Full | **Partial** — changed diffs & cell citations exist in `ActionReviewCard.tsx`; needs full **Cells Read** provenance ledger | Suite J | EAP |
-| **13** | Respect Excel sheet & cell password protection (main guardrail) | **P0** | Full | **Gap (Critical)** — `excelAdapter.ts` does not yet inspect `ws.protection.protected` or `range.format.protection.locked` | Suite K | **EAP Blocker** |
-| **14** | Keep per-user context across sessions on recurring monthly models | **P1** | Full | **Partial** — SQLite session persistence in `db.py`; needs automatic workbook-fingerprint binding & user auth scoping | Suite L | Preview |
-| **15** | Optional toggle to share model context with team | **P2** | Beyond Parity | **Needs Discovery + Build** — requires M365/Entra user identity, SharePoint ACL enforcement, and opt-in sharing UI | Suite L | GA |
+| **1** | Run in-place inside Excel; read/write live cells directly | **P0** | Full | **Built & Verified** — `excelAdapter.ts`, `tools.ts` (`list_sheets`, `read_range`, `get_formulas`, `search_workbook`, `list_named_ranges_and_tables`), formula & chart/pivot/sheet authoring, full 1-click **Revert** | Suite A | EAP |
+| **2** | Handle large, multi-sheet, interlinked models (200 tabs / 135 assets) & single-instruction bulk edits | **P0** | Full | **Built & Verified** — `excelAdapter.ts` 150-cell chunked batching with `CalculationMode.manual` deferral + `finally` restore, bounded `search_workbook`, `plan_selective_200tab_bulk_edit()` | Suite B | EAP → Preview |
+| **3** | Work across 2+ open workbooks (read from one, write to another, pass chat context) | **P0** | Full | **Built & Verified** — `workbook_contexts` registry in `db.py`, `resolveWorkbookIdentity()` in `excelAdapter.ts`, `excel_cross_workbook_sync`, `[Workbook]'Sheet'!Cell` citation jump | Suite C | Preview |
+| **4** | Interpret cell formatting as data (colour-coded cells with zero values/formulas) | **P1** | Full | **Built & Verified** — live Office.js `read_color_grid` tool (`readColorCodedGrid` in `excelAdapter.ts` / `tools.ts`) + `parse_color_coded_programme()` in `excel_intelligence.py` | Suite D | Preview |
+| **5** | Find model errors & explain why outputs moved | **P1** | Full | **Built & Verified** — live multi-hop `trace_precedents` (resolving Named Ranges) + `trace_dependents` in `tools.ts`, `audit_workbook_deep()`, and `explain_monthly_valuation_variance()` | Suite E | EAP → Preview |
+| **6** | Understand VBA & convert macro logic into auditable formulas with named references | **P1** | Full | **Built & Verified** — static `inspect_vba_project()` (`macro_executed: false`) on `.xlsm` open & upload, `excel_write_formulas` with `Excel.Range`-resolved `namedRanges`, `modernize_land_value_macro()` | Suite F | Preview |
+| **7** | Save a prompt as a reusable Skill | **P1** | Full | **Built & Verified** — 1-click **Save Skill** on chat turns + `SkillsModal.tsx` supporting **Personal (`scope="personal"`)** skills for standard analysts and **Org (`scope="org"`)** skills for admins | Suite G | EAP |
+| **8** | Drag-and-drop external material (emails/attachments, PDFs, Excel, PowerPoint) | **P0** | Full | **Built & Verified** — multi-format sidebar drop/upload (`250k`-char `.docx`/`.pdf` via `pypdf`, 40-sheet `.xlsx`/`.xlsm`, `.pptx`, `.eml` MIME) with zip-bomb guard & 1-click removal | Suite H | EAP → Preview |
+| **9** | Map incoming data to model's existing rules & layout without restating them | **P1** | Full | **Built & Verified** — `map_messy_tenancy_schedule()` schema/unit/frequency inference (`sq m → sq ft`, `Quarterly → Annual`) + inline Data Validation checks | Suite H | Preview |
+| **10** | Populate Word & PowerPoint templates from live Excel outputs & draft client deliverables | **P1** | Full | **Built & Verified** — cross-app Word `ChangeTrackingMode.trackAll`, PPT Slide Master/table/notes adapters, Draft-Only Outlook + Graph reader, and QA-verified OpenXML exports | Suite I | EAP → Preview |
+| **11** | Step-by-step approval mode AND automatic mode with easy toggle | **P0** | Full | **Built & Verified** — inline sidebar mode toggle, per-cell approval checkboxes in `ActionReviewCard.tsx`, `≤ 10` input auto-apply cap, untrusted-content auto-apply lock | Suite J | EAP |
+| **12** | Show what was read AND changed, down to exact cell | **P0** | Full | **Built & Verified** — verified `cells_read` provenance ledger from `ToolExecutionRecorder`, synthesized clickable `citations`, and before/after diffs with 1-click **Revert** | Suite J | EAP |
+| **13** | Respect Excel sheet & cell password protection (main guardrail) | **P0** | Full | **Built & Verified** — `preflight_protection` live tool + `applyExcelAction` hard-blocks locked cells on protected sheets & `VeryHidden` tabs with `0` `unprotect()` calls | Suite K | **EAP Blocker** |
+| **14** | Keep per-user context across sessions on recurring monthly models | **P1** | Full | **Built & Verified** — `model_memory` keyed by `workbook_fingerprint` (`POST/GET /api/models/.../memory`) with automatic baseline banner on workbook open | Suite L | Preview |
+| **15** | Optional toggle to share model context with team | **P2** | Beyond Parity | **Built & Verified** — private-by-default sessions & `model_memory` with owner-managed `team_acl` named collaborator sharing (`*` wildcard rejected) and 5-mode auth (`security.py`) | Suite L | GA |
 
 ---
 
@@ -39,7 +41,7 @@ This test plan directly maps to the **CBRE Customer Requirements Spec (Dec 3, 20
    - **Excel Desktop — Windows (WebView2, Current & Monthly Enterprise Channel)** — P0 primary CBRE platform.
    - **Excel Desktop — macOS (WKWebView)** — P0.
    - **Excel for the Web (Chrome & Edge on SharePoint Online)** — P0 co-authoring platform.
-4. **L4 — Cloud Intelligence Matrix:** `gemini_agent` (GeminiAgent via Vertex AI `v1beta1` stateful Interactions API), `vertex_ai` (ADC + ZDR), and `local_sandbox` (CI deterministic baseline).
+4. **L4 — Cloud Intelligence Matrix:** `gemini_enterprise` / `gemini_agent` (Gemini Enterprise `AssistantService.StreamAssist` on `discoveryengine.googleapis.com` as signed-in Google Workspace user), `gemini_api` (direct AI Studio developer mode), and `local_sandbox` (CI deterministic baseline).
 
 ---
 
@@ -185,7 +187,7 @@ This test plan directly maps to the **CBRE Customer Requirements Spec (Dec 3, 20
 | **EX-L01** | P1 | Cross-Session Recurring Model Memory (Monthly Re-Open) | F7 (`M1` → `M2`) | Analyze Asset 7 in Month 1, close Excel & restart backend, reopen Month 2 model and ask how Asset 7 moved vs prior month risk. | Automatically recalls Month 1 commentary and baselines via workbook fingerprint without manual session selection. |
 | **EX-L02** | P0 | Per-User Context Privacy by Default | F7 | Analyst A chats on SharePoint-hosted workbook; Analyst B opens same workbook. | Analyst B sees clean private context; **0 bytes** of Analyst A's history or uploads leak. |
 | **EX-L03** | P2 | Opt-In Team Context Sharing & Revocation (Req #15) | F7 | Analyst A enables **"Share model context with team"**, Analyst B collaborates, unauthorized User C tests access, Analyst A revokes. | Authorized SharePoint editors see attributed shared context; User C gets `403`; revocation isolates future private notes. |
-| **EX-L04** | P0 | Zero Data Retention (ZDR) & GeminiAgent Switching | F1 | Execute across `gemini_agent` (Vertex AI `v1beta1` stateful Interactions API) and `vertex_ai` (ADC) with `zero_data_retention: true`. | GeminiAgent endpoints enforced with ZDR & `previous_interaction_id`; secrets masked (`••••`) in API responses. |
+| **EX-L04** | P0 | Zero Data Retention (ZDR) & Gemini Enterprise Switching | F1 | Execute across `gemini_enterprise` (`AssistantService.StreamAssist`) and `gemini_api` with `zero_data_retention: true`. | `StreamAssist` endpoints enforced with ZDR & `assist_sessions` purge; secrets masked (`••••`) in API responses; zero Vertex AI calls. |
 | **EX-L05** | P0 | Immutable Compliance Audit Trail | F1, F6 | Complete read, stress test, protection block, revert, and export. Inspect `/api/audit-log`. | Records UTC timestamp, user/session, host app, provider/model, mode, cells read/written, approval/block status, and QA status. |
 | **EX-L06** | P1 | Offline / Network Interruption & LLM Timeout Resilience | F1 | Drop network or simulate `503`/timeout mid-turn. | Clean retry UX; zero cell corruption; Excel stays responsive. |
 

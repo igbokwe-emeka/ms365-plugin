@@ -45,7 +45,9 @@ export const MarkdownView: React.FC<MarkdownViewProps> = ({ text }) => {
         .replace(/^\||\|$/g, '')
         .split('|')
         .map((c) => c.trim());
-      i += 2; // skip separator row
+      const nextTrimmed = lines[i + 1].trim();
+      const isSeparator = /^\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(nextTrimmed);
+      i += isSeparator ? 2 : 1;
       const rows: string[][] = [];
       while (i < lines.length && lines[i].trim().startsWith('|')) {
         rows.push(

@@ -58,15 +58,17 @@ flowchart TD
         DB[("SQLite State & Audit DB<br/>(gemini_agent_m365.db)")]
     end
 
-    subgraph Cloud["Cloud & Local Intelligence Providers"]
-        GA["Google Cloud GeminiAgent<br/>Vertex AI v1beta1 Interactions API"]
-        VAI["Google Cloud Vertex AI<br/>(ADC · Zero Data Retention)"]
-        GAPI["Google Gemini API<br/>(Direct API Key)"]
-        LSB["Local Sandbox Engine<br/>(Offline Deterministic)"]
+    subgraph Cloud["Identity & Cloud Intelligence Providers"]
+        GID["Google Identity OAuth 2.0 + PKCE<br/>(Office Dialog API · Internal Consent)"]
+        GE["Gemini Enterprise<br/>AssistantService.StreamAssist<br/>(discoveryengine.googleapis.com)"]
+        GAPI["Google Gemini API<br/>(Direct AI Studio Key · Dev Mode)"]
+        LSB["Local Sandbox Engine<br/>(Offline Deterministic Demo/CI)"]
     end
 
     XL & PPT & WD & OL --> BR --> SB --> API
-    API <-->|"HTTPS REST + WebSocket"| MAIN
+    SB <-->|"1. displayDialogAsync(/auth/start)"| GID
+    API <-->|"2. HTTPS SSE (/api/chat) + WS"| MAIN
+    MAIN <-->|"OAuth Code + Token Refresh"| GID
     MAIN --> ENG
     MAIN --> DB
     MAIN --> SKL
@@ -75,8 +77,8 @@ flowchart TD
     ENG --> XLI
     ENG --> SKL
     ENG --> CON
-    ENG -->|"Primary / Configurable"| GA & VAI & GAPI
-    ENG -->|"Offline / Graceful Fallback"| LSB
+    ENG -->|"3. Bearer <user_google_token>"| GE
+    ENG -->|"Optional Dev / Offline"| GAPI & LSB
 ```
 
 ### Key Architectural Boundaries
@@ -95,32 +97,35 @@ When a user runs a sensitivity test in Excel and switches to PowerPoint or Word,
 sequenceDiagram
     participant U as Analyst
     participant XL as Excel Taskpane
-    participant API as FastAPI + SessionHub
+    participant API as Thin BFF (FastAPI / Cloud Run)
     participant ENG as GeminiAgent Engine
-    participant VAI as Vertex AI Interactions API
+    participant GE as Gemini Enterprise (StreamAssist)
     participant PPT as PowerPoint Taskpane
 
-    U->>XL: "Run +25 bps Exit Cap stress test"
-    XL->>XL: Capture live workbook snapshot via Office.js
-    XL->>API: POST /api/sessions/{id}/chat (context + prompt)
+    U->>XL: Sign in with Google (Office.context.ui.displayDialogAsync)
+    XL->>API: GET /auth/start -> Google OAuth 2.0 + PKCE -> /auth/callback
+    API-->>XL: messageParent({ authenticated: true, sessionToken })
+    U->>XL: "Run +25 bps Exit Cap stress test" (Include selection = ON)
+    XL->>XL: Capture bounded workbook range via Excel.run()
+    XL->>API: POST /api/sessions/{id}/chat/stream (or POST /api/chat) + Bearer <sessionToken>
     API->>ENG: run_gemini_agent_turn(...)
-    ENG->>VAI: POST /v1beta1/.../interactions (store=true, previous_interaction_id)
-    VAI-->>ENG: Structured JSON (content, citations, cells_read, actions, metrics)
-    ENG->>API: Persist messages + new interaction_id in SQLite
-    API-->>XL: ChatResponse (ActionReviewCard: Highlighted Cell Diffs)
+    ENG->>GE: POST .../engines/{engine}/assistants/default_assistant:streamAssist (Bearer <user_google_token>)
+    GE-->>ENG: Streamed JSON array (answer.replies, invokedSkills, sessionInfo.session)
+    ENG->>API: Persist messages + per-(session, user) assist_session in SQLite
+    API-->>XL: SSE stream (delta, tool_call, done -> ActionReviewCard: Insert into selected cells)
     API--)PPT: WS broadcast: new_messages + shared_metrics
-    U->>XL: Click "Apply" on ActionReviewCard
-    XL->>XL: Write unlocked input cell E19 + highlight #FEF3C7
+    U->>XL: Click "Insert into selected cells" / "Apply" on ActionReviewCard
+    XL->>XL: Write unlocked input cell E19 + highlight #FEF3C7 via Excel.run()
     XL->>API: POST /api/sessions/{id}/actions/{action_id}/status (applied)
     API->>API: Update shared_metrics + append audit_log
     API--)PPT: WS broadcast: action_status + updated shared_metrics
     Note over PPT: PowerPoint sidebar immediately sees<br/>updated Exit Cap, DSCR, and Levered IRR
 ```
 
-### Why Two Layers of Memory?
+### Why a Thin Cloud Run / FastAPI BFF + Two Layers of Memory?
 
-1. **Application-Level Structured Memory (SQLite):** Stores `shared_metrics`, per-app `context_snapshots`, multi-workbook `workbook_contexts`, uploaded `documents`, and cross-period `model_memory` keyed by `workbook_fingerprint`. This ensures deterministic numbers are always available to every app and never drift.
-2. **Model-Level Stateful Memory (`previous_interaction_id`):** When running on the Vertex AI `v1beta1` Interactions API (`store: true`), GeminiAgent chains `previous_interaction_id` across turns and across Office apps, preserving nuanced reasoning context without re-sending the entire transcript on every turn. If an interaction ID expires (`400`/`404`), the engine transparently retries fresh without failing the user's turn.
+1. **Thin BFF Security & Streaming Normalization (`google_identity.py` + `gemini_enterprise.py`):** Keeps the Google OAuth `client_secret` and long-lived `refresh_token` encrypted server-side (`Fernet` in `google_sessions`) so users do not have to re-authenticate every hour, and converts `StreamAssist`'s chunked JSON-array response into clean Server-Sent Events (`SSE`) without browser CORS quirks.
+2. **Application-Level + Agent-Level Stateful Memory (`assist_sessions` + SQLite):** Stores `shared_metrics`, per-app `context_snapshots`, multi-workbook `workbook_contexts`, uploaded `documents`, and cross-period `model_memory`, while persisting `sessionInfo.session` from `StreamAssistResponse` per `(session_id, user_id)` so the Gemini Enterprise agent preserves full multi-turn conversation history across Excel, PowerPoint, Word, and Outlook.
 
 ---
 
@@ -152,14 +157,13 @@ Institutional financial models expose failure modes that pure LLM prompting cann
 
 ---
 
-## 6. Cloud Intelligence Abstraction & Fallback Pipeline
+## 6. Cloud Intelligence Abstraction (Zero Vertex AI)
 
-`backend/app/gemini_agent_engine.py` decouples the Office Add-in from any single model endpoint:
+`backend/app/gemini_agent_engine.py` and `backend/app/gemini_enterprise.py` call **Gemini Enterprise** directly and **never call Vertex AI**:
 
-1. **`gemini_agent` (Vertex AI Stateful Interactions API):** Calls `https://{host}/v1beta1/projects/{project}/locations/{location}/interactions` using GCP OAuth2 tokens resolved via Application Default Credentials (ADC) with fallback to `gcloud auth print-access-token`. Supports `store: true` and `previous_interaction_id` chaining.
-2. **`vertex_ai` (Google Cloud Vertex AI SDK):** Uses `google-genai` (`genai.Client(vertexai=True, ...)`) with ADC and Zero Data Retention.
-3. **`gemini_api` (Direct Gemini API):** Uses `google-genai` with a user-supplied API key (stored locally, masked as `AIza••••••••XXXX` on read).
-4. **`local_sandbox` (Offline Deterministic Engine):** Executes structured domain workflows, formula audits, and cross-app action generation locally with zero network calls. Also acts as a **graceful fallback** if a cloud provider is unconfigured or temporarily unreachable, annotating `provider_used` transparently so the user always knows which engine answered.
+1. **`gemini_enterprise` / `gemini_agent` (Gemini Enterprise `AssistantService.StreamAssist`):** Calls `POST https://{location-}discoveryengine.googleapis.com/v1/projects/{project}/locations/{location}/collections/default_collection/engines/{engine}/assistants/default_assistant:streamAssist` using the signed-in Google Workspace user's least-privilege OAuth token (`https://www.googleapis.com/auth/discoveryengine.assist.readwrite`), `X-Goog-User-Project` header, optional `agentsSpec.agentSpecs[0].agentId`, `userMetadata.timeZone`, and stateful `sessionInfo.session` chaining across turns. Proposed tables and formulas render as an explicit **"Insert into selected cells"** reviewable action (`Excel.run` only on user click).
+2. **`gemini_api` (Direct Gemini API — Developer Mode):** Uses `google-genai` against Google AI Studio with a developer-supplied API key (stored locally, masked as `AIza••••••••XXXX` on read).
+3. **`local_sandbox` (Offline Deterministic Demo/CI Engine):** Available only when `GEMINI_AGENT_DEMO_MODE=1` for offline evaluation and automated regression tests. Live mode never substitutes scripted answers when a cloud call fails.
 
 ---
 
@@ -185,7 +189,7 @@ Anthropic's **Claude for Microsoft 365** (including Claude in Excel, PowerPoint,
 | Capability Area | Claude for Microsoft 365 | GeminiAgent for Microsoft 365 | Key Architectural Differentiator |
 | :--- | :--- | :--- | :--- |
 | **Office App Coverage** | Excel, PowerPoint, Word, Outlook (rolled out as separate/linked add-ins) | Unified Office.js add-in for **Excel, PowerPoint, Word, & Outlook** + built-in **4-App Browser Simulator** | Single codebase (`taskpane.html`) auto-adapts to `Office.context.host`; full simulator enables instant evaluation without an M365 tenant. |
-| **Cross-App Continuity** | Shared context across supported Office apps | Real-time WebSocket `SessionHub` + SQLite `shared_metrics` + Vertex AI `previous_interaction_id` | Combines deterministic structured metric sync with server-side stateful LLM memory across all 4 apps simultaneously. |
+| **Cross-App Continuity** | Shared context across supported Office apps | Real-time WebSocket `SessionHub` + SQLite `shared_metrics` + Gemini Enterprise `StreamAssist` `sessionInfo.session` | Combines deterministic structured metric sync with server-side stateful Gemini Enterprise session memory across all 4 apps simultaneously. |
 | **Excel Formula Preservation & Citations** | Inline cell citations and formula explanations | Clickable cell citations (`'Sheet'!Addr`) + explicit **`cells_read` provenance** + highlighted cell diffs (`#FEF3C7`) with 1-click **Revert** | Every turn explicitly audits which cells were read as evidence (`cells_read`) before proposing any edit. |
 | **Password-Protected & Locked Sheets** | Relies on LLM prompt compliance & Office.js runtime errors | Deterministic pre-flight `inspect_workbook_protection()` + explicit `blockedEdits` payload | Hard-blocks locked formula edits, never requests sheet passwords, and validates against Excel Data Validation lists. |
 | **Large / Complex Excel Models (200+ Tabs, Color-Coding, VBA)** | Context-window & Office.js batching limits | Dedicated `excel_intelligence.py`: 200-tab selective bulk planner, RGB/theme color-coded programme parser, static `.xlsm` VBA inspector | Offloads structural/visual/VBA inspection to deterministic Python (`openpyxl`/ZIP XML) so the LLM reasons over exact facts rather than truncated cell dumps. |
@@ -195,19 +199,26 @@ Anthropic's **Claude for Microsoft 365** (including Claude in Excel, PowerPoint,
 | **Outlook Safety** | Inbox triage & draft replies | Inbox triage + calendar free/busy conflict checks + hard **`draftOnly: true`** guardrail | Architecturally prevents auto-sending emails or meeting invites; every Outlook action is staged as a reviewable draft. |
 | **Reusable Workflows / Skills** | Claude Skills / Cowork instructions | Open, Git-versionable **`SKILL.md`** files with YAML frontmatter, slash commands, CRUD API, and built-in protection for governed org skills | Skills live as plain Markdown in `skills/<name>/SKILL.md` — easy to code-review, version in Git, and deploy across teams. |
 | **Recurring Model Memory & Team Privacy** | Workspace-level memory controls | `model_memory` keyed by `workbook_fingerprint`; **private-by-default** with explicit owner-managed Team ACLs (`private` vs `team_acl`) | Analysts retain strict ownership of deal memory until they explicitly share it with named collaborators. |
-| **Cloud Backend, ZDR & Data Residency** | Anthropic API / AWS Bedrock / Vertex AI / Azure Foundry | **Google Cloud Native** (Vertex AI stateful Interactions API, ADC, ZDR, GCP VPC/IAM) + Gemini API + offline **Local Sandbox** | Organizations standardized on Google Cloud keep all inference, IAM, VPC Service Controls, and billing inside their own GCP project. |
+| **Cloud Backend, ZDR & Data Residency** | Managed SaaS / Multi-Cloud | **Gemini Enterprise (`AssistantService.StreamAssist`)** called as the signed-in Google Workspace user (`discoveryengine.assist.readwrite`) + ZDR + GCP IAM/VPC-SC | Calls Gemini Enterprise directly with per-user Google Identity OAuth 2.0 + PKCE (never calls raw model endpoints on behalf of a shared service account). |
 | **Deployment & Customization** | Managed SaaS add-in (closed source) | **Open, self-hostable FastAPI + React codebase** with both Unified M365 JSON Manifest and XML manifests | Enterprises can audit every line of code, add custom internal MCP connectors (BigQuery, SharePoint, internal ERPs), and host inside their own cloud perimeter. |
 
-### Summary: Current Capabilities vs. Roadmap to Full Parity
+### Summary: Implemented Enterprise Parity Capabilities
 
-**Implemented today:**
-- Unified cross-app WebSocket + SQLite state hub and Vertex AI `v1beta1` stateful Interactions API (`previous_interaction_id`).
-- Bounded live document context reading across Excel (selection + used-range grids/formulas), Word (body text + comments), PowerPoint (slide shape text), and Outlook (active email body/metadata), plus `pypdf` PDF extraction and prompt-ranked document chunk retrieval.
-- Batched, protection-aware Office.js Excel edits with persistent undo backups; Word Tracked Changes with automatic mode restoration and ID/content comment matching; PowerPoint Slide Master layout/placeholder updates; and strict Draft-Only Outlook compose with payload timestamp parsing.
-- Opt-in demo mode (`GEMINI_AGENT_DEMO_MODE`), explicit cloud error reporting (zero silent fallback), honest `cells_read` & QA badges, bearer-token / trusted-header / local-single-user auth (`security.py`), admin-only config/skills, and ACL-enforced exports, audit logs, and WebSockets.
+All core cross-app, spreadsheet authoring, document redlining, presentation native-object, Graph-backed Outlook, streaming, identity, and governance capabilities are implemented in the current codebase:
 
-**Remaining roadmap items for full enterprise parity with Claude for Microsoft 365:**
-- **Multi-step Gemini function-calling loop** exposing live Office.js read tools (`read_range`, `list_sheets`, `get_formulas`, `read_slide`, `read_doc_section`) for arbitrary on-demand queries on very large workbooks.
-- **Microsoft Entra ID SSO** (`WebApplicationInfo` in Office manifests + `Office.auth.getAccessToken()` JWT verification) replacing static bearer tokens.
-- **Live external connector clients** (Microsoft Graph OBO for Mail/Calendar/SharePoint and BigQuery MCP/client) replacing `needs_config` placeholder connectors.
-- **Native PowerPoint chart/table creation** and Excel pivot/conditional-formatting authoring via Office.js.
+- **Cloud & Local Intelligence Providers (Zero Vertex AI):**
+  1. **`gemini_enterprise` / `gemini_agent` (`gemini_enterprise.py`):** Calls Discovery Engine `AssistantService.StreamAssist` (`discoveryengine.googleapis.com`) with the signed-in user's Google OAuth token (`google_identity.py`), real-time token streaming (`JsonArrayStream`), `invokedSkills` / `invocationTools` status pills, `connectorAuthErrors` prompts, per-(session, user) `assist_sessions` continuity, and explicit **"Insert into selected cells"** reviewable table/formula actions.
+  2. **`gemini_api` (`gemini_agent_engine.py`):** Direct Google AI Studio API-key developer mode with multi-step `google-genai` tool loop offloaded via `asyncio.to_thread`.
+  3. **`local_sandbox`:** Opt-in offline demo/CI engine (`GEMINI_AGENT_DEMO_MODE=1` only; live mode never fabricates fallback answers).
+- **16 Live Read-Only Office.js & Browser-Side Microsoft Graph Tools (`office_tools.py` + `frontend/src/office/tools.ts`):**
+  - **Excel (9 tools):** `list_sheets`, `read_range` (with `getResizedRange` bounding + workbook Named Range resolution), `get_formulas`, `preflight_protection`, `search_workbook` (bounded block scanner), `list_named_ranges_and_tables`, `trace_precedents` (1–3 hops + Named Range resolution), `trace_dependents`, and `read_color_grid` (RGB cell fill extraction for colour-coded schedules).
+  - **PowerPoint (1 tool):** `read_slide` (reads any slide `1..N`, shape text, `Table` cell values, and Speaker Notes).
+  - **Word (1 tool):** `read_doc_section` (clause search + up to 500 headings).
+  - **Outlook (5 tools):** `read_mail_item` + browser-side Microsoft Graph `search_mailbox` (capped at 25), `read_mail_thread`, `find_meeting_times`, and `read_mail_attachments` (`.docx`/`.xlsx`/`.csv`/`.txt` inline extraction; Graph tokens never leave the browser; `Mail.Send` never requested).
+- **Full Native Object Authoring & 1-Click Revert:**
+  - **Excel (`excelAdapter.ts`):** Unlocked cell updates, `Excel.Range`-resolved Named-Range formula authoring, native Charts (`excel_create_chart`), native PivotTables (`excel_create_pivot`), range formatting (`excel_format_range`), and sheet/row management (`add`, `rename`, `reorder`, `insert_rows`, `delete_rows`) — all backed by persistent/session undo snapshots in `revertExcelAction`.
+  - **Word (`wordAdapter.ts`):** Native `Word.ChangeTrackingMode.trackAll` edits (failing closed if `WordApi 1.4` is absent), >255-char passage matching, comment replies/resolution, native table insertion, and `revertWordAction`.
+  - **PowerPoint (`powerpointAdapter.ts`):** Selected-slide detection (`getSelectedSlides`), locale-independent placeholder population (`PowerPointApi 1.8`), Slide Master slide creation, native table insertion, Speaker Notes editing, safe slide move/delete (`exportAsBase64`), and `revertPowerPointAction`.
+- **5 Authentication Modes & Enterprise Governance (`security.py`, `google_identity.py`, `db.py`):**
+  - **Google Identity OAuth 2.0 + PKCE** (Fernet-encrypted tokens at rest), **Microsoft Entra ID RS256 JWKS SSO**, **Bearer Tokens**, **Trusted Header**, and **Local Single-User** (with `enforce_safe_network_bind()` refusing `0.0.0.0` binds).
+  - Functional **Zero Data Retention**, OpenXML zip-bomb protection (`100 MiB` / `5,000` entries), WebSocket `Origin` CSWSH defense, untrusted prompt-injection detection (`_has_untrusted_content`), personal vs. org `SKILL.md` isolation, and OpenTelemetry instrumentation (`telemetry.py`).

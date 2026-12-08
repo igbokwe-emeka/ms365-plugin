@@ -119,16 +119,18 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
   const [connectors, setConnectors] = useState<ConnectorState[]>([]);
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('step_by_step');
   const [sharingScope, setSharingScope] = useState<SharingScope>('private');
+  const [adminPolicy, setAdminPolicy] = useState<Record<string, any>>({});
+  const [recurringMemories, setRecurringMemories] = useState<Array<Record<string, any>>>([]);
   const [settings, setSettings] = useState<ProviderSettings>({
     provider: 'gemini_agent',
-    model: 'gemini-3.8-flash',
+    model: 'gemini-3.1-pro-preview',
     gemini_api_key: '',
     gcp_project: '',
     gcp_location: 'global',
     gemini_agent_id: '',
     discovery_engine_id: '',
     discovery_location: 'global',
-    zero_data_retention: true,
+    zero_data_retention: false,
     require_human_approval: true,
     execution_mode: 'step_by_step',
   });
@@ -166,8 +168,9 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
       geminiAgentApi.listSkills(),
       geminiAgentApi.listConnectors(),
       geminiAgentApi.getSettings(),
+      geminiAgentApi.getAdminPolicy().catch(() => ({} as Record<string, any>)),
     ])
-      .then(([sess, sk, conns, st]) => {
+      .then(async ([sess, sk, conns, st, pol]) => {
         if (!active) return;
         setMessages(sess.messages || []);
         setDocuments(sess.documents || []);
@@ -175,73 +178,115 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
         setSkills(sk);
         setConnectors(conns);
         setSettings(st);
+        setAdminPolicy(pol || {});
         if (st.execution_mode) setExecutionMode(st.execution_mode);
+        if (pol && pol.allow_automatic_mode === false) {
+          setExecutionMode('step_by_step');
+        }
         if (sess.shared_metrics && onSharedMetricsChange) {
           onSharedMetricsChange(sess.shared_metrics);
+        }
+        // CBRE Req #14: Auto-lookup recurring baseline memory when opening an Excel workbook
+        if (bridge.hostApp === 'excel') {
+          try {
+            const ctx = await bridge.getContext();
+            const fp = String(ctx?.workbook_id || ctx?.file_name || '').trim();
+            if (fp && fp !== 'default') {
+              const mem = await geminiAgentApi.getModelMemory(fp).catch(() => []);
+              if (active && Array.isArray(mem) && mem.length > 0) {
+                setRecurringMemories(mem);
+              }
+            }
+          } catch {
+            // ignore context read failure on mount
+          }
         }
       })
       .catch((err) => {
         console.error('GeminiAgent bootstrap error:', err);
       });
 
-    const ws = geminiAgentApi.connectSessionWs(sessionId, (ev) => {
-      if (!active) return;
-      if (ev.type === 'new_messages') {
-        setMessages((prev) => {
-          const ids = new Set(prev.map((m) => m.id));
-          const next = [...prev];
-          if (ev.user_message && !ids.has(ev.user_message.id)) next.push(ev.user_message);
-          if (ev.assistant_message && !ids.has(ev.assistant_message.id)) next.push(ev.assistant_message);
-          return next;
-        });
-        if (ev.shared_metrics && onSharedMetricsChange) {
-          onSharedMetricsChange(ev.shared_metrics);
-        }
-      } else if (ev.type === 'action_status') {
-        setMessages((prev) =>
-          prev.map((m) => ({
-            ...m,
-            actions: m.actions.map((a) => (a.id === ev.action_id ? { ...a, status: ev.status } : a)),
-          }))
-        );
-        if (ev.shared_metrics && onSharedMetricsChange) {
-          onSharedMetricsChange(ev.shared_metrics);
-        }
-      } else if (ev.type === 'document_uploaded' && ev.document) {
-        setDocuments((prev) =>
-          prev.some((d) => d.id === ev.document.id) ? prev : [ev.document, ...prev]
-        );
-      } else if (ev.type === 'history_cleared') {
-        setMessages([]);
-      } else if (ev.type === 'tool_request' && ev.request_id && ev.tool) {
-        executeLiveOfficeTool(bridge.hostApp, String(ev.tool), ev.args || {})
-          .then((result) => {
-            if (ws && ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: 'tool_response', request_id: ev.request_id, result }));
-            }
-          })
-          .catch((err) => {
-            if (ws && ws.readyState === WebSocket.OPEN) {
-              ws.send(
-                JSON.stringify({
-                  type: 'tool_response',
-                  request_id: ev.request_id,
-                  result: { ok: false, error: err?.message || String(err) },
-                })
-              );
-            }
-          });
-      }
-    }, { hostApp: bridge.hostApp, live: bridge.mode === 'office_live' });
+    let currentWs: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let reconnectDelay = 1500;
 
-    if (ws) {
-      ws.onopen = () => active && setWsConnected(true);
-      ws.onclose = () => active && setWsConnected(false);
-    }
+    const connectWs = () => {
+      if (!active) return;
+      const ws = geminiAgentApi.connectSessionWs(
+        sessionId,
+        (ev) => {
+          if (!active) return;
+          if (ev.type === 'new_messages') {
+            setMessages((prev) => {
+              const ids = new Set(prev.map((m) => m.id));
+              const next = [...prev];
+              if (ev.user_message && !ids.has(ev.user_message.id)) next.push(ev.user_message);
+              if (ev.assistant_message && !ids.has(ev.assistant_message.id)) next.push(ev.assistant_message);
+              return next;
+            });
+            if (ev.shared_metrics && onSharedMetricsChange) {
+              onSharedMetricsChange(ev.shared_metrics);
+            }
+          } else if (ev.type === 'action_status') {
+            setMessages((prev) =>
+              prev.map((m) => ({
+                ...m,
+                actions: m.actions.map((a) => (a.id === ev.action_id ? { ...a, status: ev.status } : a)),
+              }))
+            );
+            if (ev.shared_metrics && onSharedMetricsChange) {
+              onSharedMetricsChange(ev.shared_metrics);
+            }
+          } else if (ev.type === 'document_uploaded' && ev.document) {
+            setDocuments((prev) => (prev.some((d) => d.id === ev.document.id) ? prev : [ev.document, ...prev]));
+          } else if (ev.type === 'documents_cleared') {
+            setDocuments([]);
+          } else if (ev.type === 'history_cleared') {
+            setMessages([]);
+          } else if (ev.type === 'tool_request' && ev.request_id && ev.tool) {
+            executeLiveOfficeTool(bridge.hostApp, String(ev.tool), ev.args || {})
+              .then((result) => {
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify({ type: 'tool_response', request_id: ev.request_id, result }));
+                }
+              })
+              .catch((err) => {
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                  ws.send(
+                    JSON.stringify({
+                      type: 'tool_response',
+                      request_id: ev.request_id,
+                      result: { ok: false, error: err?.message || String(err) },
+                    })
+                  );
+                }
+              });
+          }
+        },
+        { hostApp: bridge.hostApp, live: bridge.mode === 'office_live' }
+      );
+      currentWs = ws;
+      if (ws) {
+        ws.onopen = () => {
+          if (!active) return;
+          reconnectDelay = 1500;
+          setWsConnected(true);
+        };
+        ws.onclose = () => {
+          if (!active) return;
+          setWsConnected(false);
+          reconnectTimer = window.setTimeout(connectWs, reconnectDelay);
+          reconnectDelay = Math.min(reconnectDelay * 2, 10000);
+        };
+      }
+    };
+
+    connectWs();
 
     return () => {
       active = false;
-      ws?.close();
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      currentWs?.close();
     };
   }, [sessionId, bridge.hostApp, bridge.mode]);
 
@@ -372,18 +417,22 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
       showToast(`Could not apply "${action.title}": ${err?.message || String(err)}`);
       return;
     }
-    const res = await geminiAgentApi.updateActionStatus(sessionId, action.id, 'applied', {
-      selectedEditIndices: selectedEditIndices || null,
-      executionMode,
-    });
     setMessages((prev) =>
       prev.map((m) => ({
         ...m,
         actions: m.actions.map((a) => (a.id === action.id ? { ...a, status: 'applied' } : a)),
       }))
     );
-    if (res.shared_metrics && onSharedMetricsChange) {
-      onSharedMetricsChange(res.shared_metrics);
+    try {
+      const res = await geminiAgentApi.updateActionStatus(sessionId, action.id, 'applied', {
+        selectedEditIndices: selectedEditIndices || null,
+        executionMode,
+      });
+      if (res.shared_metrics && onSharedMetricsChange) {
+        onSharedMetricsChange(res.shared_metrics);
+      }
+    } catch {
+      // Ephemeral ZDR sessions do not store server-side message rows; local host state is already applied.
     }
     showToast(feedback);
   };
@@ -393,16 +442,34 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
       const msg = await bridge.revertAction(action);
       showToast(msg);
     }
-    await geminiAgentApi.updateActionStatus(sessionId, action.id, 'reverted');
     setMessages((prev) =>
       prev.map((m) => ({
         ...m,
         actions: m.actions.map((a) => (a.id === action.id ? { ...a, status: 'pending' } : a)),
       }))
     );
+    try {
+      await geminiAgentApi.updateActionStatus(sessionId, action.id, 'reverted');
+    } catch {
+      // Ephemeral ZDR sessions do not store server-side message rows
+    }
   };
 
+  const disabledFeatures = useMemo(() => {
+    const raw = Array.isArray(adminPolicy.disabled_features) ? adminPolicy.disabled_features : [];
+    return new Set(raw.map((x: any) => String(x || '').trim().toLowerCase()));
+  }, [adminPolicy]);
+  const allowUploads = adminPolicy.allow_uploads !== false && !disabledFeatures.has('uploads');
+  const allowAutoMode = adminPolicy.allow_automatic_mode !== false && !disabledFeatures.has('automatic_mode');
+  const allowSkillAuthoring = adminPolicy.allow_skill_authoring !== false && !disabledFeatures.has('skill_authoring');
+  const allowFeedback = adminPolicy.allow_feedback !== false && !disabledFeatures.has('feedback');
+  const allowDictation = !disabledFeatures.has('dictation');
+
   const handleToggleExecutionMode = async () => {
+    if (!allowAutoMode) {
+      showToast('Automatic mode is disabled by organization policy.');
+      return;
+    }
     const nextMode: ExecutionMode = executionMode === 'step_by_step' ? 'automatic' : 'step_by_step';
     setExecutionMode(nextMode);
     showToast(
@@ -452,6 +519,7 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
         title: promptText.slice(0, 44),
         category: 'CBRE Saved Prompt Skill',
         apps: [bridge.hostApp],
+        scope: 'personal',
         description: `Saved from ${bridge.hostApp.toUpperCase()} turn`,
         instructions: promptText,
       });
@@ -463,12 +531,26 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
   };
 
   const handleUploadFile = async (file: File) => {
+    if (!allowUploads) {
+      showToast('File uploads are disabled by organization policy.');
+      return;
+    }
     try {
       const doc = await geminiAgentApi.uploadDocument(sessionId, bridge.hostApp, file);
       setDocuments((prev) => (prev.some((d) => d.id === doc.id) ? prev : [doc, ...prev]));
       showToast(`Attached "${doc.filename}" — now readable across Excel, PowerPoint, Word & Outlook.`);
     } catch (err: any) {
       showToast(`Upload failed: ${err?.message || 'Error'}`);
+    }
+  };
+
+  const handleDeleteDocument = async (docId: string, filename: string) => {
+    try {
+      await geminiAgentApi.deleteDocument(sessionId, docId);
+      setDocuments((prev) => prev.filter((d) => d.id !== docId));
+      showToast(`Removed "${filename}" from session context.`);
+    } catch (err: any) {
+      showToast(`Could not remove document: ${err?.message || 'Error'}`);
     }
   };
 
@@ -500,14 +582,10 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
   };
 
   const providerChip =
-    settings.provider === 'gemini_agent'
-      ? 'GeminiAgent'
+    settings.provider === 'gemini_enterprise' || settings.provider === 'gemini_agent'
+      ? 'Gemini Enterprise'
       : settings.provider === 'local_sandbox'
       ? 'GeminiAgent Sandbox'
-      : settings.provider === 'vertex_ai'
-      ? 'Vertex AI'
-      : settings.provider === 'gemini_enterprise'
-      ? 'Gemini Enterprise'
       : 'Gemini API';
 
   const quickPrompts = APP_QUICK_PROMPTS[bridge.hostApp] || [];
@@ -660,6 +738,20 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
         </button>
       </div>
 
+      {/* CBRE Req #14: Recurring Model Memory Banner when prior-period baseline exists */}
+      {recurringMemories.length > 0 && (
+        <div
+          className="gemini-agent-context-bar"
+          style={{ paddingTop: 4, paddingBottom: 4, fontSize: 11, background: 'var(--gemini-agent-blue-soft)' }}
+          role="status"
+        >
+          <span>
+            <strong>Recurring Model Memory:</strong> {recurringMemories[0].period_label || 'Prior Baseline'} loaded (
+            {String(recurringMemories[0].summary || '').slice(0, 72)})
+          </span>
+        </div>
+      )}
+
       {/* Attached Cross-App Documents Rail */}
       {(documents.length > 0 || dragActive) && (
         <div className="gemini-agent-docs-rail" aria-label="Shared session documents">
@@ -670,11 +762,20 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
           ) : (
             documents.map((doc) => (
               <span key={doc.id} className="doc-pill" title={doc.summary}>
-                <FileText size={12} color="var(--gemini-agent-blue)" />
+                <FileText size={12} color="var(--gemini-agent-blue)" aria-hidden="true" />
                 <span>{doc.filename}</span>
                 <span className={`badge badge-${doc.uploaded_from}`} style={{ fontSize: 9.5, padding: '0 4px' }}>
                   {doc.uploaded_from}
                 </span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ padding: '0 4px', fontSize: 11, lineHeight: 1 }}
+                  aria-label={`Remove uploaded document ${doc.filename}`}
+                  onClick={() => handleDeleteDocument(doc.id, doc.filename)}
+                >
+                  ×
+                </button>
               </span>
             ))
           )}
@@ -772,7 +873,7 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
                     {msg.skill_used && <code style={{ fontSize: 10.5 }}>{msg.skill_used}</code>}
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    {msg.role === 'user' && (
+                    {msg.role === 'user' && allowSkillAuthoring && (
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"
@@ -895,7 +996,7 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
                   </details>
                 )}
 
-                {msg.role === 'assistant' && (
+                {msg.role === 'assistant' && allowFeedback && (
                   <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 4, marginTop: 2 }}>
                     <button
                       type="button"
@@ -1004,9 +1105,16 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
           </div>
         )}
 
+        {listening && (
+          <div style={{ fontSize: 10.5, color: 'var(--text-muted)', paddingBottom: 3 }} role="note">
+            Voice dictation uses your browser&apos;s Web Speech recognition service to transcribe audio into this box.
+          </div>
+        )}
+
         <div className="composer-box">
           <textarea
             className="composer-textarea"
+            aria-label={`Ask GeminiAgent in ${bridge.hostApp.toUpperCase()}`}
             placeholder={`Ask GeminiAgent in ${bridge.hostApp.toUpperCase()}… (type / for Skills or drop a PDF/doc)`}
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -1019,34 +1127,41 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
           />
           <div className="composer-toolbar">
             <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-              <input
-                ref={fileInputRef}
-                type="file"
-                hidden
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) handleUploadFile(f);
-                  e.target.value = '';
-                }}
-              />
-              <button
-                type="button"
-                className="icon-btn"
-                onClick={() => fileInputRef.current?.click()}
-                aria-label="Attach PDF, Excel, Word, or CSV document"
-                title="Bring any PDF or doc into the conversation across all 4 apps"
-              >
-                <Paperclip size={14} />
-              </button>
-              <button
-                type="button"
-                className={`icon-btn ${listening ? 'btn-primary' : ''}`}
-                onClick={handleToggleDictation}
-                aria-label={listening ? 'Stop voice dictation' : 'Start voice dictation'}
-                title="Type or talk — voice dictation"
-              >
-                {listening ? <MicOff size={14} /> : <Mic size={14} />}
-              </button>
+              {allowUploads && (
+                <>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    aria-label="Upload reference document"
+                    hidden
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) handleUploadFile(f);
+                      e.target.value = '';
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => fileInputRef.current?.click()}
+                    aria-label="Attach PDF, Excel, Word, or CSV document"
+                    title="Bring any PDF or doc into the conversation across all 4 apps"
+                  >
+                    <Paperclip size={14} />
+                  </button>
+                </>
+              )}
+              {allowDictation && (
+                <button
+                  type="button"
+                  className={`icon-btn ${listening ? 'btn-primary' : ''}`}
+                  onClick={handleToggleDictation}
+                  aria-label={listening ? 'Stop voice dictation' : 'Start voice dictation'}
+                  title="Type or talk — voice dictation (uses browser speech recognition)"
+                >
+                  {listening ? <MicOff size={14} /> : <Mic size={14} />}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
@@ -1095,12 +1210,18 @@ export const GeminiAgentSidebar: React.FC<GeminiAgentSidebarProps> = ({
       <SkillsModal
         open={skillsOpen}
         skills={skills}
+        canAuthorSkills={allowSkillAuthoring}
         onClose={() => setSkillsOpen(false)}
         onSelectSkill={(sk) => setSelectedSkill(sk)}
         onCreateSkill={async (req) => {
           const created = await geminiAgentApi.createSkill(req);
           setSkills((prev) => [...prev.filter((s) => s.name !== created.name), created]);
           showToast(`Saved reusable Skill ${created.slash_command} across ${created.apps.join(', ')}.`);
+        }}
+        onDeleteSkill={async (skillName) => {
+          await geminiAgentApi.deleteSkill(skillName);
+          setSkills((prev) => prev.filter((s) => s.name !== skillName));
+          showToast(`Deleted custom Skill /${skillName}.`);
         }}
       />
 

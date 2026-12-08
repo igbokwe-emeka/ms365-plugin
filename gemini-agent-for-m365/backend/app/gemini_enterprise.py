@@ -1,6 +1,6 @@
 """Gemini Enterprise (Discovery Engine ``AssistantService.StreamAssist``) client.
 
-The add-in sends each turn to a Gemini Enterprise agent (for example Sobi) as the signed-in user:
+The add-in sends each turn to a Gemini Enterprise agent as the signed-in user:
 
     POST https://{loc-}discoveryengine.googleapis.com/v1/projects/{p}/locations/{loc}/collections/
          default_collection/engines/{engine}/assistants/default_assistant:streamAssist
@@ -55,14 +55,18 @@ def assist_endpoint(settings: dict[str, Any]) -> tuple[str, str, str, str]:
     """Return ``(url, project, location, engine_id)`` for the configured engine or raise AssistConfigError."""
     project = str(settings.get("gcp_project") or "").strip()
     engine_id = str(settings.get("discovery_engine_id") or "").strip()
-    location = str(settings.get("discovery_location") or "global").strip() or "global"
+    location = str(settings.get("discovery_location") or settings.get("gcp_location") or "global").strip() or "global"
     if not project or not engine_id:
         raise AssistConfigError(
             "Gemini Enterprise is not configured: set the Google Cloud project and the Gemini Enterprise "
             "engine (app) ID in Settings, or GOOGLE_CLOUD_PROJECT and DISCOVERY_ENGINE_ID in .env."
         )
-    if not re.fullmatch(r"[a-z0-9-]+", location) or not re.fullmatch(r"[A-Za-z0-9_.-]+", engine_id):
-        raise AssistConfigError("Gemini Enterprise location or engine ID contains invalid characters.")
+    if (
+        not re.fullmatch(r"[A-Za-z0-9_.:-]+", project)
+        or not re.fullmatch(r"[a-z0-9-]+", location)
+        or not re.fullmatch(r"[A-Za-z0-9_.-]+", engine_id)
+    ):
+        raise AssistConfigError("Gemini Enterprise project, location, or engine ID contains invalid characters.")
     host = "discoveryengine.googleapis.com" if location == "global" else f"{location}-discoveryengine.googleapis.com"
     url = (
         f"https://{host}/v1/projects/{project}/locations/{location}/collections/default_collection/"
@@ -214,6 +218,9 @@ class AssistAccumulator:
             if text:
                 if content.get("thought"):
                     self._emit({"stage": "status", "detail": "Thinking…"})
+                elif self.state == "SUCCEEDED" and self.text_parts and text == "".join(self.text_parts):
+                    # Final SUCCEEDED chunk echoed the full text already streamed during IN_PROGRESS
+                    pass
                 else:
                     self.text_parts.append(text)
                     self._emit({"stage": "delta", "text": text})
@@ -231,12 +238,20 @@ class AssistAccumulator:
                     name = str(item)
                 if name and name not in self.tools:
                     self.tools.append(str(name))
-                    self._emit({"stage": "tool_call", "tool": f"Gemini Enterprise · {name}", "args": {}})
+                    self._emit({"stage": "tool_call", "tool": f"Working… · {name}", "args": {}})
         for container in (chunk, answer):
             for key, val in container.items():
                 if "autherror" in key.lower() and val:
                     for err in val if isinstance(val, list) else [val]:
-                        self.auth_errors.append(json.dumps(err, default=str)[:300] if not isinstance(err, str) else err)
+                        msg = json.dumps(err, default=str)[:300] if not isinstance(err, str) else err
+                        if msg not in self.auth_errors:
+                            self.auth_errors.append(msg)
+                            self._emit(
+                                {
+                                    "stage": "status",
+                                    "detail": "Connector OAuth consent needed in Gemini Enterprise",
+                                }
+                            )
 
     def _add_reference(self, ref: Any) -> None:
         if not isinstance(ref, dict):
@@ -361,6 +376,41 @@ def table_insert_action(text: str, context: OfficeContextSnapshot | None) -> dic
     }
 
 
+_FENCED_FORMULA = re.compile(r"```(?:excel|xlsx|formula)?\s*\n(\s*=[A-Z0-9_.\s(][^\n`]{1,400})\n```", re.IGNORECASE)
+
+
+def formula_insert_action(text: str, context: OfficeContextSnapshot | None) -> dict[str, Any] | None:
+    """Turn a fenced Excel formula in an answer into an explicit 'Insert into selected cells' reviewable action."""
+    anchor = _anchor(context)
+    if anchor is None:
+        return None
+    m = _FENCED_FORMULA.search(text or "")
+    if not m:
+        return None
+    formula = m.group(1).strip()
+    sheet, col0, row0 = anchor
+    target_addr = f"{_num_to_col(col0)}{row0}"
+    return {
+        "app": "excel",
+        "action_type": "excel_write_formulas",
+        "title": f"Insert formula into {sheet}!{target_addr}",
+        "summary": "Write the proposed Excel formula into the selected cell. Review before applying.",
+        "review_badge": "Insert into selected cells",
+        "payload": {
+            "edits": [
+                {
+                    "sheet": sheet,
+                    "addr": target_addr,
+                    "label": "Proposed Formula",
+                    "oldValue": "",
+                    "newValue": formula,
+                }
+            ],
+            "source": "gemini_enterprise_formula",
+        },
+    }
+
+
 # ---------------------------------------------------------------------------
 # The call
 # ---------------------------------------------------------------------------
@@ -399,7 +449,10 @@ async def call_stream_assist(
     except AssistConfigError as exc:
         return None, str(exc)
 
-    agent_id = str(settings.get("gemini_enterprise_agent_id") or "").strip()
+    agent_id = str(settings.get("gemini_enterprise_agent_id") or settings.get("gemini_agent_id") or "").strip()
+    quota_project = str(settings.get("gcp_project_number") or "").strip() or project
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]+", quota_project):
+        quota_project = project
     engine_path = f"projects/{project}/locations/{location}/collections/default_collection/engines/{engine_id}"
     previous = get_assist_session(session_id, user_id)
     body: dict[str, Any] = {
@@ -418,7 +471,7 @@ async def call_stream_assist(
 
     headers = {
         "Authorization": f"Bearer {token}",
-        "X-Goog-User-Project": project,
+        "X-Goog-User-Project": quota_project,
         "Content-Type": "application/json",
     }
     acc = AssistAccumulator(on_progress)

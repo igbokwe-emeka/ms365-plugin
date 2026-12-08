@@ -111,14 +111,39 @@ OFFICE_TOOL_SPECS: list[dict[str, Any]] = [
     },
     {
         "name": "trace_precedents",
-        "description": "Trace direct precedent and dependent cell references for a specific formula cell in Excel.",
+        "description": "Trace precedent cell and Named Range chains (up to 3 hops) for a formula cell in Excel.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "sheet": {"type": "STRING", "description": "Worksheet name."},
                 "addr": {"type": "STRING", "description": "Single cell address (e.g. 'E24')."},
+                "depth": {"type": "INTEGER", "description": "Number of precedent hops to walk (1-3, default 2)."},
             },
             "required": ["sheet", "addr"],
+        },
+    },
+    {
+        "name": "trace_dependents",
+        "description": "Find all cells across the workbook whose formulas directly depend on the specified cell.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "sheet": {"type": "STRING", "description": "Worksheet name."},
+                "addr": {"type": "STRING", "description": "Single cell address (e.g. 'B5')."},
+            },
+            "required": ["sheet", "addr"],
+        },
+    },
+    {
+        "name": "read_color_grid",
+        "description": "Read cell background RGB fill colours and values from a sheet range (for colour-coded construction programmes or heatmaps where formatting encodes data).",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "sheet": {"type": "STRING", "description": "Worksheet name."},
+                "range_address": {"type": "STRING", "description": "A1 range address (e.g. 'A8:AK50')."},
+            },
+            "required": ["sheet", "range_address"],
         },
     },
     {
@@ -180,6 +205,8 @@ TOOL_HOSTS: dict[str, str] = {
     "search_workbook": "excel",
     "list_named_ranges_and_tables": "excel",
     "trace_precedents": "excel",
+    "trace_dependents": "excel",
+    "read_color_grid": "excel",
     "read_slide": "powerpoint",
     "read_doc_section": "word",
     "read_mail_item": "outlook",
@@ -422,9 +449,12 @@ class ToolExecutionRecorder:
         if result.get("ok") is True:
             ref = ""
             sheet = str(result.get("sheet") or "")
-            if tool_name in ("read_range", "get_formulas"):
-                rng = str(result.get("range_address") or "")
+            if tool_name in ("read_range", "get_formulas", "read_color_grid"):
+                rng = str(result.get("range_address") or args.get("range_address") or "")
                 ref = rng if "!" in rng or not sheet else f"'{sheet}'!{rng}"
+            elif tool_name in ("trace_precedents", "trace_dependents"):
+                c_addr = str(result.get("addr") or args.get("addr") or "")
+                ref = c_addr if "!" in c_addr or not sheet else f"'{sheet}'!{c_addr}"
             elif tool_name == "preflight_protection" and source == "live_office_ws":
                 cells = result.get("cells") or []
                 addrs = ", ".join(str(c.get("addr")) for c in cells if isinstance(c, dict))

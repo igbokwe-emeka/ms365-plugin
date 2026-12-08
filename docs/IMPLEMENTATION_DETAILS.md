@@ -24,100 +24,107 @@ This guide is written for software engineers, security reviewers, and contributo
 
 | File | Responsibility |
 | :--- | :--- |
-| `config.py` | Lightweight `.env` loader, path resolution (`WORKSPACE_ROOT`, `SKILLS_DIR`, `DB_PATH`, `EXPORTS_DIR`), CORS allowlist (`CORS_ORIGINS`), upload cap (`MAX_UPLOAD_BYTES`), and smart default provider inference (`_infer_default_provider`). |
-| `models.py` | Pydantic v2 schemas for all requests, responses, `GeminiAgentMessage`, `ProposedAction`, `Citation`, `CellReadProvenance`, `HarnessStep`, `QACheck`, `OfficeContextSnapshot`, `SkillDefinition`, `ConnectorState`, and `ProviderSettings`. |
-| `security.py` | Principal resolution (`resolve_principal`, which also takes the WebSocket `?token=` query parameter; `get_principal` dependency) supporting Bearer tokens (`GEMINI_AGENT_API_TOKENS`), Trusted Header proxy mode (`GEMINI_AGENT_TRUST_USER_HEADER`), and Local Single-User mode, plus `require_admin`. |
-| `db.py` | SQLite connection manager, schema initialization, idempotent column migrations (`_ensure_column`), full 128-bit session IDs, strict session/ACL enforcement (`can_user_access_session` denies unknown sessions and rejects `*` wildcards), `workbook_contexts`, `model_memory`, `documents`, `kv_settings`, and `audit_log`. |
-| `main.py` | FastAPI application, `SessionHub` WebSocket pub/sub room manager, REST endpoints, safe file upload text extraction (`.eml`, `.docx`, `.xlsx`, `.xlsm`, `.pptx`, `.txt`/`.csv`/`.json`/`.md`, binary fallback), manifest download routes, and single-port static hosting of `frontend/dist`. |
-| `gemini_agent_engine.py` | Core orchestration engine (`run_gemini_agent_turn`), system prompt contract (`SYSTEM_INSTRUCTIONS`), Vertex AI `v1beta1` stateful Interactions API client (`_call_gemini_agent`), Vertex AI / Gemini API SDK client (`_call_gemini_or_vertex`), GCP token resolver (`_get_gcp_access_token`), and deterministic local sandbox engine. |
-| `excel_intelligence.py` | Deterministic `openpyxl` & ZIP/XML analysis library: sheet/cell protection inspection, Data Validation checking, deep formula/error sweep, RGB/theme color-coded schedule parser, shifted-column alignment, static `.xlsm` VBA project inspection, 200-tab selective bulk planner, and `.eml` MIME extraction. |
-| `skills_registry.py` | Discovers, parses (YAML frontmatter + Markdown body), creates, updates, and deletes `skills/<slug>/SKILL.md` files while protecting built-in governed skills from mutation. |
-| `connectors.py` | Manages toggleable enterprise connector states (`workspace_mount`, `gemini_agent_sandbox`, `m365_graph_mcp`, `bigquery_cre_mcp`, `notebooklm_enterprise`) and formats grounding notes injected into prompts. |
-| `sandbox_bridge.py` | Compiles standalone `.xlsx` (`openpyxl`), `.docx` (`python-docx`), and `.pptx` (`python-pptx`) deliverables into `backend/data/exports/` and runs closed-loop QA verification (`run_sandbox_qa`). |
-| `workspace_loader.py` | Bootstraps the 4-app browser simulator from real workspace files (`CBRE_Institutional_CRE_Underwriting_Model.xlsm` and `CBRE_Claude_to_GeminiAgent_Capability_Mapping.pptx`) plus synchronized sample Word IC Memo and Outlook Inbox state. |
+| `config.py` | `.env` loader, path resolution, CORS allowlist (`CORS_ORIGINS`), upload cap (`MAX_UPLOAD_BYTES`), `demo_mode_enabled()`, and provider/model defaults (`gemini-3.1-pro-preview`, `zero_data_retention` flag). |
+| `models.py` | Pydantic v2 schemas for all requests, responses, `GeminiAgentMessage`, 19 `ProposedAction` types, `Citation`, `CellReadProvenance`, `SkillDefinition` (`scope: "org" \| "personal"`, `max_length=32000`), `AdminPolicy`, and `ProviderSettings`. |
+| `security.py` | 5-mode authentication (`google_oauth`, `entra_sso` RS256 JWKS verification, `token`, `trusted_header`, `local_single_user`), `enforce_safe_network_bind()` loopback guard, and `require_admin`. |
+| `google_identity.py` | Google OAuth 2.0 Authorization Code + PKCE BFF for Office Dialog sign-in (`oauth_pending`, Fernet-encrypted `google_sessions`, automatic refresh, revocation). |
+| `gemini_enterprise.py` | Discovery Engine `AssistantService.StreamAssist` streaming client (`JsonArrayStream`, `AssistAccumulator`, user OAuth token forwarding, `X-Goog-User-Project` support, Markdown-table & fenced-formula `"Insert into selected cells"` reviewable action builders). |
+| `office_tools.py` | Tool schemas (`OFFICE_TOOL_SPECS`, 16 tools), `TOOL_HOSTS` host-pane router, `ToolExecutionRecorder` verified `cells_read` ledger, and bounded snapshot fallback. |
+| `db.py` | SQLite schema & migrations (`sessions`, `messages`, `context_snapshots`, `workbook_contexts`, `model_memory`, `documents`, `user_skills`, `assist_sessions`, `feedback`, `kv_settings`, `audit_log`), functional `zero_data_retention_enabled()` guard & purge, and 30-day retention scheduler. |
+| `main.py` | FastAPI app, `SessionHub` WebSocket RPC & broadcast router (with `Origin` CSWSH validation), `/auth/start` + `/auth/callback` & `/api/auth/google/*` OAuth routes, `/api/chat` & `/api/sessions/{id}/chat/stream` SSE endpoints, `_validate_zip_archive()` zip-bomb guard, `250k`-char `.docx`/`.pdf`/`.xlsx`/`.xlsm` (static VBA) extraction, document delete routes, admin policy/analytics/purge routes, and static `frontend/dist` hosting. |
+| `gemini_agent_engine.py` | Core turn orchestrator (`run_gemini_agent_turn`) routing `gemini_enterprise`/`gemini_agent` exclusively to `AssistantService.StreamAssist` (zero Vertex AI calls), developer `gemini_api` tool loop, `_has_untrusted_content` injection guard, verified citation synthesis, and opt-in demo engine. |
+| `excel_intelligence.py` | Deterministic `openpyxl` & ZIP/XML engine: protection pre-flight, deep error & silent-anomaly sweep, monthly valuation variance bridge, RGB colour-coded programme parser, static `inspect_vba_project()`, `modernize_land_value_macro()`, 200-tab bulk planner, and messy tenancy mapper. |
+| `skills_registry.py` | Discovers/parses org `skills/<slug>/SKILL.md` files + per-user `user_skills` SQLite rows while keeping built-in governed skills immutable. |
+| `connectors.py` | Manages enterprise connector metadata (reporting honest `needs_config` states in live mode). |
+| `sandbox_bridge.py` | Compiles standalone `.xlsx`, `.docx`, and `.pptx` deliverables and runs OpenXML QA verification. |
+| `telemetry.py` | Optional OpenTelemetry tracer/event exporter (`OTEL_EXPORTER_OTLP_ENDPOINT`). |
+| `workspace_loader.py` | Bootstraps the 4-app browser simulator from workspace `.xlsm` and `.pptx` fixtures. |
 
 ### Frontend (`gemini-agent-for-m365/frontend/src/`)
 
 | File / Directory | Responsibility |
 | :--- | :--- |
-| `main-taskpane.tsx` | Entrypoint for `taskpane.html` (live Microsoft 365 Office Add-in sidebar & standalone taskpane preview). |
+| `main-taskpane.tsx` | Entrypoint for `taskpane.html`, wrapped in `AuthGate.tsx` and Office theme detector. |
 | `main-workbench.tsx` | Entrypoint for `index.html` (interactive 4-app browser simulator). |
-| `api/client.ts` | Typed Fetch + WebSocket client (`geminiAgentApi`) wrapping all backend endpoints and `X-GeminiAgent-User` identity propagation. |
-| `types/geminiAgent.ts` | TypeScript interfaces mirroring backend Pydantic models. |
-| `office/bridge.ts` | Dual-mode Office host detector (`Office.context.host` vs. simulator) routing context reads, citation navigation, and action execution to the active adapter. |
-| `office/excelAdapter.ts` | Live `Excel.run` integration: sheet/formula snapshot capture, unlocked cell writes with `#FEF3C7` diff highlighting, 1-click revert, and citation selection. |
-| `office/wordAdapter.ts` | Live `Word.run` integration: section/comment extraction, native `Word.ChangeTrackingMode.trackAll` edits, and comment thread replies. |
-| `office/powerpointAdapter.ts` | Live `PowerPoint.run` integration: slide context capture and Slide Master-preserving updates/inserts. |
-| `office/outlookAdapter.ts` | Live `Office.context.mailbox` integration: thread reading and strictly draft-only compose (`displayReplyAllForm` / draft creation — never auto-sends). |
-| `components/GeminiAgentSidebar.tsx` | Main chat & orchestration UI: session switcher, execution mode toggle, private/team sharing popover, document uploader, connector toggles, slash-command picker, and message stream. |
-| `components/ActionReviewCard.tsx` | Reviewable diff UI for proposed actions with **Apply**, **Revert**, and **Dismiss** controls, blocked-edit warnings, and QA badges. |
-| `components/SettingsModal.tsx` | 3-tab modal: **Cloud Backend** (provider/model/GCP/API key), **Install in Microsoft 365** (manifest downloads), and **Audit Log**. |
-| `components/SkillsModal.tsx` | Browse, invoke, create, edit, and delete `SKILL.md` workflows. |
-| `components/simulator/*` | Interactive `ExcelSimulator`, `PowerPointSimulator`, `WordSimulator`, `OutlookSimulator`, and `WorkbenchApp` shell. |
+| `components/AuthGate.tsx` | Enforces Google Workspace sign-in via Office Dialog API when backend runs in `google_oauth` mode. |
+| `api/client.ts` | Typed Fetch + SSE (`chatStream` with `AbortSignal`) + WebSocket client (`geminiAgentApi`) + Office Dialog OAuth helper (`signInWithGoogle`). |
+| `office/bridge.ts` | Dual-mode Office host router (`excel`, `word`, `powerpoint`, `outlook`) for context reads, citation jumps, apply, and revert. |
+| `office/tools.ts` | Executes all 16 live read-only Office.js & browser-side Graph tools requested over WebSocket (`tool_request` -> `tool_response`). |
+| `office/excelAdapter.ts` | Batched `Excel.run` context reads, `readColorCodedGrid`, protection/Data-Validation-safe writes, `Excel.Range` Named-Range authoring, native Charts/PivotTables/formatting/sheet ops, and full `revertExcelAction`. |
+| `office/wordAdapter.ts` | `Word.run` context/comments/tracked-revisions reader, mandatory `Word.ChangeTrackingMode.trackAll` edits (>255-char safe, refuses untracked hosts), comment replies, native tables, and `revertWordAction`. |
+| `office/powerpointAdapter.ts` | `PowerPoint.run` selected-slide & shape reader, locale-independent placeholder updates, Slide Master slide creation, native tables, Speaker Notes, safe slide delete/move, and `revertPowerPointAction`. |
+| `office/outlookAdapter.ts` & `outlookGraph.ts` & `graphAuth.ts` | Active mail item reader, Draft-Only compose/meeting staging, and browser-side MSAL/SSO Microsoft Graph client (`Mail.ReadWrite`, `Calendars.Read`). |
+| `components/GeminiAgentSidebar.tsx` | Unified chat stream, SSE streaming/Stop, Step-by-Step vs. Automatic toggle, Private/Team ACL sharing, recurring `model_memory` banner, document upload/delete chips, dictation with privacy disclosure, and policy-gated controls. |
+| `components/ActionReviewCard.tsx` | Reviewable diff cards with per-cell checkboxes, untrusted-source alert banner, protection-blocked callouts, and **Apply / Revert** buttons. |
+| `components/SettingsModal.tsx` & `SkillsModal.tsx` | 4-tab Settings modal (Cloud Backend, Install in M365 + Graph Connect, Admin Policy, Audit Log) and Personal/Org `SKILL.md` modal. |
 
 ---
 
 ## 2. Backend REST & WebSocket API Reference
 
-All session-scoped and memory-scoped endpoints accept the optional header `X-GeminiAgent-User` (default: `local-user`) to enforce private-by-default ownership and Team ACL checks.
+Authentication is resolved by `security.py` (`google_oauth`, `entra_sso`, `token`, `trusted_header`, or `local_single_user`).
 
-### Health, Bootstrap & Settings
+### Auth, Health, Bootstrap & Settings
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/health` | Service health, active `provider`, `model`, `gcp_project`, and UTC timestamp. |
-| `GET` | `/api/gemini-agent/status` | Live connectivity check against Google Cloud Vertex AI AgentService / Interactions API. |
+| `GET` | `/api/health` | Service health, active `provider`, `model` (`gemini-3.1-pro-preview`), `demo_mode`, `auth_mode`, and UTC timestamp. |
+| `GET` | `/api/auth/config` | Public auth discovery (`auth_mode`, `google_sign_in`). |
+| `GET` | `/api/auth/google/start` & `/callback` | Google OAuth 2.0 + PKCE flow inside Office Dialog API (`messageParent`). |
+| `GET` / `POST` | `/api/auth/me` & `/api/auth/logout` | Current authenticated `Principal` (`user_id`, `is_admin`) and Google session revocation. |
+| `GET` | `/api/gemini-agent/status` | Connectivity / endpoint status for `gemini_agent` or `gemini_enterprise`. |
 | `GET` | `/api/workspace/bootstrap` | Loads workspace `.xlsm`, `.pptx`, Word IC Memo, and Outlook Inbox state for the 4-app simulator. |
-| `GET` | `/api/settings` | Returns active `ProviderSettings` with `gemini_api_key` masked (`xxxx••••••••xxxx`). |
-| `PUT` | `/api/settings` | Updates `ProviderSettings` (preserves stored secret if masked placeholder is echoed back) and records an audit event. |
+| `GET` / `PUT` | `/api/settings` | Admin-only update of `ProviderSettings` (`gemini_api_key` masked; toggling `zero_data_retention: true` purges stored content). |
+| `GET` / `PUT` | `/api/admin/policy` | Organization feature gates (`allow_uploads`, `allow_automatic_mode`, `allow_skill_authoring`, `allow_cross_app`, `allow_feedback`, `disabled_features`) & `retention_days`. |
+| `POST` / `GET` | `/api/admin/retention/purge` & `/api/admin/analytics` | Admin-only retention purge and usage telemetry summary. |
 
-### Sessions, Cross-App Context & Chat
+### Sessions, Cross-App Context, Streaming Chat & Documents
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/sessions` | Lists sessions owned by or team-shared with `X-GeminiAgent-User`. |
-| `POST` | `/api/sessions` | Creates a new private session (`{"title": "...", "workbook_fingerprint": "..."}`). |
-| `GET` | `/api/sessions/{session_id}` | Returns session metadata, `messages`, `shared_metrics`, `contexts`, `workbooks`, and `documents` (returns `403` if unauthorized). |
-| `PUT` | `/api/sessions/{session_id}/sharing` | Owner-only update of `sharing_scope` (`private` \| `team_acl`) and `shared_with_users` list; broadcasts `sharing_updated`. |
-| `GET` | `/api/sessions/{session_id}/workbooks` | Lists all registered Excel `workbook_contexts` for multi-workbook sessions. |
-| `POST` | `/api/sessions/{session_id}/context` | Upserts an `OfficeContextSnapshot` for `excel` \| `powerpoint` \| `word` \| `outlook` and broadcasts `context_updated`. |
-| `POST` | `/api/sessions/{session_id}/chat` | Runs a turn via `run_gemini_agent_turn`, persists user + assistant messages, broadcasts `new_messages`, and returns `ChatResponse`. |
-| `POST` | `/api/sessions/{session_id}/actions/{action_id}/status` | Marks a `ProposedAction` as `applied`, `reverted`, or `dismissed`, applies `metricsUpdate` if present, logs audit event, and broadcasts `action_status`. |
-| `POST` | `/api/sessions/{session_id}/upload` | Multipart file upload (max 25 MB), extracts structured text, persists to `documents`, and broadcasts `document_uploaded`. |
-| `WS` | `/ws/session/{session_id}` | Real-time WebSocket room pushing `context_updated`, `new_messages`, `action_status`, `document_uploaded`, and `sharing_updated` events to all open taskpanes. |
+| `GET` / `POST` | `/api/sessions` | Lists accessible sessions or creates a private 128-bit session (`workbook_fingerprint` optional). |
+| `GET` | `/api/sessions/{session_id}` | Returns session metadata, `messages`, `shared_metrics`, `contexts`, `workbooks`, and `documents` (`403` if unauthorized). |
+| `PUT` | `/api/sessions/{session_id}/sharing` | Owner-only update of `sharing_scope` (`private` \| `team_acl`) with named `shared_with_users` (`*` rejected with `422`). |
+| `DELETE` | `/api/sessions/{session_id}/messages` | Owner/admin erasure of session chat history; broadcasts `history_cleared`. |
+| `GET` / `POST` | `/api/sessions/{session_id}/workbooks` & `/context` | Multi-workbook context registry and live `OfficeContextSnapshot` sync. |
+| `POST` | `/api/sessions/{session_id}/chat` & `/chat/stream` | Synchronous JSON or **SSE streaming** (`status`, `tool_call`, `delta`, `done`) turn with clean disconnect cancellation (0 orphaned rows). |
+| `POST` | `/api/sessions/{session_id}/feedback` | Records thumbs-up/down message rating when `allow_feedback` is enabled. |
+| `POST` | `/api/sessions/{session_id}/actions/{action_id}/status` | Marks a `ProposedAction` as `applied`, `reverted`, or `dismissed` and syncs `shared_metrics`. |
+| `POST` | `/api/sessions/{session_id}/upload` | Multipart upload (max 20 MB compressed, 100 MiB uncompressed zip-bomb guard, 250k-char extraction). |
+| `DELETE` | `/api/sessions/{session_id}/documents` & `/documents/{doc_id}` | Owner/admin deletion of uploaded session documents. |
+| `WS` | `/ws/session/{session_id}` | Origin-validated WebSocket room for real-time cross-app broadcast and live `tool_request` / `tool_response` RPCs. |
 
 ### Recurring Model Memory, Skills, Connectors, Exports & Manifests
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| `POST` | `/api/models/memory` | Saves a cross-period summary & key metrics keyed by `workbook_fingerprint` (private or `team_acl`). |
-| `GET` | `/api/models/{fingerprint}/memory` | Retrieves ACL-filtered historical memory entries for a workbook fingerprint. |
-| `GET` | `/api/skills` | Lists all parsed `SKILL.md` skills (optional `?host_app=excel\|word\|powerpoint\|outlook` filter). |
-| `POST` | `/api/skills` | Creates a custom `SKILL.md` file on disk. |
-| `PUT` | `/api/skills/{skill_name}` | Updates a custom skill (`403` for built-in governed skills). |
-| `DELETE` | `/api/skills/{skill_name}` | Deletes a custom skill (`403` for built-in governed skills). |
-| `GET` | `/api/connectors` | Lists all enterprise connectors and their enabled/connected states. |
-| `PUT` | `/api/connectors/{connector_id}` | Toggles a connector (`{"enabled": true\|false}`). |
-| `GET` | `/api/audit-log` | Returns recent governance audit events (`?limit=40`). |
-| `POST` | `/api/export/{xlsx\|docx\|pptx}` | Compiles and QA-verifies an Office deliverable and returns it as a `FileResponse`. |
+| `POST` / `GET` | `/api/models/memory` & `/api/models/{fingerprint}/memory` | Saves and retrieves ACL-filtered period-over-period workbook baseline memory. |
+| `GET` / `POST` / `PUT` / `DELETE` | `/api/skills` & `/api/skills/{skill_name}` | Personal (`scope="personal"`, per-user SQLite) and Org (`scope="org"`, admin-only `SKILL.md`) CRUD; built-in skills immutable (`403`). |
+| `GET` / `PUT` | `/api/connectors` & `/api/connectors/{connector_id}` | Lists connectors and admin-only enable/disable toggles. |
+| `GET` | `/api/audit-log` | Returns ACL-filtered governance audit events (`?limit=40`). |
+| `POST` | `/api/export/{xlsx\|docx\|pptx}` | Compiles and QA-verifies standalone OpenXML deliverables. |
 | `GET` | `/api/manifests/{filename}` | Downloads `unified-manifest.json`, `manifest-excel-word-ppt.xml`, or `manifest-outlook.xml`. |
 
 ---
 
 ## 3. SQLite Persistence Schema & Migrations
 
-`backend/app/db.py` initializes `backend/data/gemini_agent_m365.db` with 8 tables and runs idempotent `_ensure_column` migrations on startup:
+`backend/app/db.py` and `google_identity.py` initialize `backend/data/gemini_agent_m365.db` with 13 tables:
 
 | Table | Primary Key | Purpose |
 | :--- | :--- | :--- |
-| `sessions` | `id` | Session metadata, `shared_metrics_json`, `owner_user_id`, `workbook_fingerprint`, `sharing_scope`, `shared_with_users_json`, `last_interaction_id`. |
-| `messages` | `id` | Ordered cross-app chat transcript including `host_app`, `skill_used`, `provider_used`, `execution_mode`, `citations_json`, `cells_read_json`, `actions_json`, `harness_json`, and `qa_json`. |
-| `context_snapshots` | `(session_id, host_app)` | Latest active file, view, selection, and serialized snapshot per Office host app. |
-| `workbook_contexts` | `(session_id, workbook_id)` | Multi-workbook registry allowing multiple open Excel files in the same session. |
-| `model_memory` | `id` | Recurring period-over-period workbook memory keyed by `workbook_fingerprint` with owner & Team ACL controls. |
-| `documents` | `id` | Uploaded session files and extracted text shared across all 4 apps. |
-| `kv_settings` | `key` | Persisted `provider_settings` and `connector_overrides`. |
-| `audit_log` | `id` | Append-only governance event log with `event_type`, `host_app`, `summary`, and `metadata_json`. |
+| `sessions` | `id` | 128-bit session metadata, `shared_metrics_json`, `owner_user_id`, `workbook_fingerprint`, `sharing_scope`, `shared_with_users_json`, `last_interaction_id`. |
+| `messages` | `id` | Cross-app transcript (`citations_json`, `cells_read_json`, `actions_json`, `harness_json`, `qa_json`); skipped/purged when `zero_data_retention=true`. |
+| `context_snapshots` | `(session_id, host_app)` | Latest active file, view, selection, and bounded snapshot per Office host. |
+| `workbook_contexts` | `(session_id, workbook_id)` | Multi-workbook registry allowing concurrent Excel files in one session. |
+| `model_memory` | `id` | Recurring workbook baselines keyed by `workbook_fingerprint` with owner & Team ACL controls. |
+| `documents` | `id` | Uploaded session files and extracted text (`≤ 250,000` chars). |
+| `user_skills` | `(owner_user_id, name)` | Personal analyst `SKILL.md` definitions isolated per user. |
+| `assist_sessions` | `(session_id, user_id)` | Per-(session, user) Discovery Engine `StreamAssist` session continuity resource names. |
+| `oauth_pending` & `google_sessions` | `state` / `token_hash` | PKCE state/verifiers and SHA-256 hashed app sessions with Fernet-encrypted Google refresh/access tokens. |
+| `feedback` | `id` | Message rating telemetry (`up` / `down` + optional comment). |
+| `kv_settings` | `key` | Persisted `provider_settings`, `admin_policy`, and `connector_overrides`. |
+| `audit_log` | `id` | Append-only governance event log with UTC timestamps and structured metadata. |
 
 ---
 
@@ -162,12 +169,12 @@ Both cloud LLMs (`SYSTEM_INSTRUCTIONS`) and the local sandbox engine emit a stri
 }
 ```
 
-Supported `action_type` values:
-- **Excel:** `excel_update_cells`, `excel_write_formulas`, `excel_audit_formulas`, `excel_cross_workbook_sync`
-- **Word:** `word_tracked_edit`, `word_comment_reply`
-- **PowerPoint:** `powerpoint_update_slide`, `powerpoint_add_slide`
-- **Outlook:** `outlook_draft_reply`, `outlook_schedule_meeting`
-- **Cross-App:** `cross_app_sync`
+Supported `action_type` values (19 total):
+- **Excel (8):** `excel_update_cells`, `excel_write_formulas`, `excel_audit_formulas`, `excel_cross_workbook_sync`, `excel_create_chart`, `excel_create_pivot`, `excel_format_range`, `excel_manage_sheets`
+- **Word (3):** `word_tracked_edit`, `word_comment_reply`, `word_insert_table`
+- **PowerPoint (5):** `powerpoint_update_slide`, `powerpoint_add_slide`, `powerpoint_insert_table`, `powerpoint_manage_slides`, `powerpoint_set_notes`
+- **Outlook (2):** `outlook_draft_reply`, `outlook_schedule_meeting`
+- **Cross-App (1):** `cross_app_sync`
 
 ---
 
@@ -230,7 +237,7 @@ The repository enforces a 4-layer verification pyramid:
 | **1. Backend Unit & 15-Requirement Excel Suite** | `npm run test:backend` | `tests/test_backend.py` (cross-app workflow, skills, connectors, uploads, manifests, OpenXML exports) + `tests/test_excel_cbre_plan.py` (Suites A–L covering 200-tab models, multi-workbook disambiguation, color-coded programmes, error sweeps, VBA inspection, password-protected sheets, recurring memory, private/team ACLs, and audit logging). |
 | **2. Frontend Typecheck & Production Build** | `npm run typecheck && npm run build:frontend` | Strict TypeScript compilation (`tsc --noEmit`) and Vite production bundle generation (`dist/`). |
 | **3. Playwright E2E UI & Office.js Adapter Tests** | `npm run test:e2e` | `frontend/e2e/excel-cbre-ui.spec.ts` & `excel-officejs-adapter.spec.ts` verifying live DOM rendering, diff application/revert, settings, skills, and Office.js bridge contracts. |
-| **4. Live Cloud Integration Tests** *(opt-in)* | `GOOGLE_CLOUD_PROJECT=<id> npm run test:live` | `tests/test_live_gemini_agent.py` verifying live Vertex AI `v1beta1` Interactions API connectivity, `previous_interaction_id` chaining across Excel → Word, and ZDR enforcement (automatically skipped if `GOOGLE_CLOUD_PROJECT` is unset). |
+| **4. Live Cloud Integration Tests** *(opt-in)* | `GOOGLE_CLOUD_PROJECT=<id> DISCOVERY_ENGINE_ID=<engine> npm run test:live` | `tests/test_live_gemini_agent.py` verifying live Gemini Enterprise `AssistantService.StreamAssist` (`discoveryengine.googleapis.com`) connectivity and `sessionInfo.session` chaining across Excel → Word (automatically skipped if `DISCOVERY_ENGINE_ID` is unset). |
 
 ---
 
@@ -238,9 +245,9 @@ The repository enforces a 4-layer verification pyramid:
 
 Before deploying **GeminiAgent for Microsoft 365** to a corporate Microsoft 365 tenant:
 
-1. **TLS & Hosting:** Build the frontend (`npm run build:frontend`) and host FastAPI behind a reverse proxy (Cloud Run, GKE Ingress, or NGINX) with valid HTTPS certificates. FastAPI automatically serves `frontend/dist` on `/` when built.
+1. **TLS & Hosting:** Build the frontend (`npm run build:frontend`) and host FastAPI behind Cloud Run, GKE Ingress, or NGINX with valid HTTPS certificates. FastAPI automatically serves `frontend/dist` on `/` when built.
 2. **Restrict CORS:** Set `GEMINI_AGENT_CORS_ORIGINS` in `.env` to your exact production add-in origin and Microsoft 365 web hosts rather than `*`.
-3. **Authentication & Identity:** Replace the client-supplied `X-GeminiAgent-User` header with verified Microsoft Entra ID SSO tokens (`Office.auth.getAccessToken()`) validated on the backend via JWKS.
+3. **Google Identity OAuth 2.0 + PKCE:** Create an Internal Web application OAuth 2.0 Client ID in GCP Console with redirect URI `https://<your-cloud-run-app>/auth/callback` (or `/api/auth/google/callback`), least-privilege scope `https://www.googleapis.com/auth/discoveryengine.assist.readwrite`, and set `GEMINI_AGENT_GOOGLE_CLIENT_ID`, `GEMINI_AGENT_GOOGLE_CLIENT_SECRET`, and `GEMINI_AGENT_TOKEN_ENC_KEY` (Fernet key).
 4. **Shared Database & WebSocket Scale-Out:** For multi-instance Cloud Run / GKE deployments, swap SQLite (`db.py`) for Cloud SQL (PostgreSQL) and back `SessionHub` with Redis Pub/Sub.
-5. **Manifest URLs:** Update `https://localhost:3000` in `manifests/unified-manifest.json` (and XML manifests if used) to your production HTTPS origin and deploy via **Microsoft 365 Admin Center → Integrated Apps**.
-6. **Google Cloud IAM & ZDR:** Run the backend under a least-privilege GCP Service Account with `roles/aiplatform.user`, enable VPC Service Controls if required, and keep `zero_data_retention: true` enforced.
+5. **Manifest URLs:** Run `GEMINI_AGENT_PUBLIC_URL=https://<your-cloud-run-app> node scripts/build-production-manifests.mjs` (which preserves `accounts.google.com` in `<AppDomains>` / `validDomains`) and deploy via **Microsoft 365 Admin Center → Integrated Apps**.
+6. **Gemini Enterprise IAM & Licences:** Grant each signed-in Google Workspace user a Gemini Enterprise licence and `roles/discoveryengine.user` (`discoveryengine.assistants.assist`) on the GCP project/engine.

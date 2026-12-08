@@ -14,7 +14,7 @@
   <Description DefaultValue="Triage inbox threads, find open calendar slots across attendees, and draft replies waiting for your review — connected to your GeminiAgent Word, Excel, and PowerPoint context."/>
   <IconUrl DefaultValue="https://localhost:3000/icons/gemini-agent-64.png"/>
   <HighResolutionIconUrl DefaultValue="https://localhost:3000/icons/gemini-agent-128.png"/>
-  <SupportUrl DefaultValue="https://cloud.google.com/vertex-ai"/>
+  <SupportUrl DefaultValue="https://cloud.google.com/gemini-enterprise"/>
 
   <AppDomains>
     <AppDomain>https://localhost:3000</AppDomain>

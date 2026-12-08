@@ -7,8 +7,13 @@ import {
   revertExcelAction,
 } from './excelAdapter';
 import { applyOutlookAction, readOutlookContext } from './outlookAdapter';
-import { applyPowerPointAction, readPowerPointContext, revertPowerPointAction } from './powerpointAdapter';
-import { applyWordAction, readWordContext } from './wordAdapter';
+import {
+  applyPowerPointAction,
+  jumpToPowerPointCitation,
+  readPowerPointContext,
+  revertPowerPointAction,
+} from './powerpointAdapter';
+import { applyWordAction, jumpToWordCitation, readWordContext, revertWordAction } from './wordAdapter';
 
 declare const Office: any;
 
@@ -56,6 +61,7 @@ export function createLiveOfficeBridge(hostApp: HostApp): OfficeHostBridge {
     },
     revertAction: async (action: ProposedAction) => {
       if (hostApp === 'excel') return revertExcelAction(action);
+      if (hostApp === 'word') return revertWordAction(action);
       if (hostApp === 'powerpoint') return revertPowerPointAction(action);
       return 'Action status reverted.';
     },
@@ -66,6 +72,10 @@ export function createLiveOfficeBridge(hostApp: HostApp): OfficeHostBridge {
     navigateCitation: async (app: HostApp, ref: string) => {
       if (app === 'excel' && hostApp === 'excel') {
         await jumpToExcelCitation(ref);
+      } else if (app === 'word' && hostApp === 'word') {
+        await jumpToWordCitation(ref);
+      } else if (app === 'powerpoint' && hostApp === 'powerpoint') {
+        await jumpToPowerPointCitation(ref);
       }
     },
   };

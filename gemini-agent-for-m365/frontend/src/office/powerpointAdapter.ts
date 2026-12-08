@@ -49,6 +49,26 @@ export async function readPowerPointContext(): Promise<OfficeContextSnapshot> {
     await context.sync();
 
     const slideCount = slides.items.length;
+    let selectedSlideLabel = slideCount > 0 ? 'Slide 1' : 'Empty Deck';
+    let selectedSlideIndex = 1;
+    if (pptApiSupported('1.5') && typeof context.presentation.getSelectedSlides === 'function') {
+      try {
+        const selected = context.presentation.getSelectedSlides();
+        selected.load('items/id');
+        await context.sync();
+        const selId = String(selected?.items?.[0]?.id || '');
+        if (selId) {
+          const pos = slides.items.findIndex((s: any) => String(s.id || '') === selId);
+          if (pos >= 0) {
+            selectedSlideIndex = pos + 1;
+            selectedSlideLabel = `Slide ${selectedSlideIndex}`;
+          }
+        }
+      } catch {
+        // Host does not support getSelectedSlides; keep Slide 1 default
+      }
+    }
+
     const toInspect = slides.items.slice(0, MAX_SLIDES_TO_READ);
     for (const sl of toInspect) {
       sl.shapes.load('items/id,items/name,items/type');
@@ -92,29 +112,101 @@ export async function readPowerPointContext(): Promise<OfficeContextSnapshot> {
       host_app: 'powerpoint',
       file_name: 'Active PowerPoint Deck',
       active_view: `${slideCount} Slide(s)`,
-      selection: 'Active Slide',
-      summary: `PowerPoint presentation (${slideCount} slide(s)): ${preview.slice(0, 400)}`,
+      selection: selectedSlideLabel,
+      summary: `PowerPoint presentation (${slideCount} slide(s), selected ${selectedSlideLabel}): ${preview.slice(0, 400)}`,
       data: {
         slideCount,
+        selectedSlideIndex,
         slides: slideSummaries,
       },
     };
   });
 }
 
-/** Session-only undo snapshots for deleted slides (exported .pptx base64 is too large for document settings). */
-const DELETED_SLIDE_BACKUPS = new Map<string, { base64: string; prevSlideId: string; position: number }>();
+type PptUndoBackup =
+  | { kind: 'deleted_slide'; base64: string; prevSlideId: string; position: number }
+  | { kind: 'added_slide'; slideId: string }
+  | { kind: 'inserted_table'; slideIndex: number; shapeId: string }
+  | { kind: 'updated_notes'; slideIndex: number; previousNotes: string };
+
+/** Session-only undo snapshots for PowerPoint actions. */
+const PPT_ACTION_BACKUPS = new Map<string, PptUndoBackup>();
 
 export async function revertPowerPointAction(action: ProposedAction): Promise<string> {
-  const backup = DELETED_SLIDE_BACKUPS.get(action.id);
+  const backup = PPT_ACTION_BACKUPS.get(action.id);
   if (!backup) return 'Action status reverted (no slide snapshot available to restore).';
   return PowerPoint.run(async (context: any) => {
-    const opts: Record<string, any> = { formatting: 'KeepSourceFormatting' };
-    if (backup.prevSlideId) opts.targetSlideId = backup.prevSlideId;
-    context.presentation.insertSlidesFromBase64(backup.base64, opts);
+    const slides = context.presentation.slides;
+    slides.load('items/id');
     await context.sync();
-    DELETED_SLIDE_BACKUPS.delete(action.id);
-    return `Re-inserted the deleted slide at position ${backup.position}.`;
+
+    if (backup.kind === 'deleted_slide') {
+      const opts: Record<string, any> = { formatting: 'KeepSourceFormatting' };
+      if (backup.prevSlideId) opts.targetSlideId = backup.prevSlideId;
+      context.presentation.insertSlidesFromBase64(backup.base64, opts);
+      await context.sync();
+      PPT_ACTION_BACKUPS.delete(action.id);
+      return `Re-inserted the deleted slide at position ${backup.position}.`;
+    }
+
+    if (backup.kind === 'added_slide') {
+      const target = slides.items.find((s: any) => String(s.id || '') === backup.slideId);
+      if (target && typeof target.delete === 'function') {
+        target.delete();
+        await context.sync();
+      }
+      PPT_ACTION_BACKUPS.delete(action.id);
+      return 'Removed the added slide.';
+    }
+
+    if (backup.kind === 'inserted_table') {
+      const sl = slides.items[backup.slideIndex];
+      if (sl) {
+        sl.shapes.load('items/id');
+        await context.sync();
+        const sh = (sl.shapes.items || []).find((x: any) => String(x.id || '') === backup.shapeId);
+        if (sh && typeof sh.delete === 'function') {
+          sh.delete();
+          await context.sync();
+        }
+      }
+      PPT_ACTION_BACKUPS.delete(action.id);
+      return `Removed inserted table from Slide ${backup.slideIndex + 1}.`;
+    }
+
+    if (backup.kind === 'updated_notes') {
+      const sl = slides.items[backup.slideIndex];
+      if (sl?.notesSlide) {
+        sl.notesSlide.notesTextFrame.textRange.text = backup.previousNotes;
+        await context.sync();
+      }
+      PPT_ACTION_BACKUPS.delete(action.id);
+      return `Restored Speaker Notes on Slide ${backup.slideIndex + 1}.`;
+    }
+
+    PPT_ACTION_BACKUPS.delete(action.id);
+    return 'Reverted PowerPoint action.';
+  });
+}
+
+function resolveRequestedSlideIndex(payload: Record<string, any> | undefined, slideCount: number): number {
+  const raw = payload?.targetIndex ?? payload?.slideIndex ?? payload?.slide?.index ?? 1;
+  return Math.max(0, Math.min((Number(raw) || 1) - 1, Math.max(0, slideCount - 1)));
+}
+
+export async function jumpToPowerPointCitation(ref: string): Promise<void> {
+  const m = String(ref || '').match(/slide\s*(\d+)/i) || String(ref || '').match(/^(\d+)$/);
+  if (!m) return;
+  const idx = Math.max(1, Number(m[1]));
+  await PowerPoint.run(async (context: any) => {
+    const slides = context.presentation.slides;
+    slides.load('items/id');
+    await context.sync();
+    const target = slides.items[idx - 1];
+    if (target && typeof context.presentation.setSelectedSlides === 'function') {
+      context.presentation.setSelectedSlides([target.id]);
+      await context.sync();
+    }
   });
 }
 
@@ -128,7 +220,7 @@ export async function applyPowerPointAction(action: ProposedAction): Promise<str
       if (!pptApiSupported('1.8')) {
         throw new Error('Native PowerPoint tables require PowerPointApi 1.8+.');
       }
-      const idx = Math.max(0, Math.min((action.payload?.targetIndex || 1) - 1, Math.max(0, slides.items.length - 1)));
+      const idx = resolveRequestedSlideIndex(action.payload, slides.items.length);
       const targetSlide = slides.items[idx];
       if (!targetSlide) throw new Error('No slide available for table insertion.');
       const headers: string[] = Array.isArray(action.payload?.headers) ? action.payload.headers.map(String) : [];
@@ -137,27 +229,32 @@ export async function applyPowerPointAction(action: ProposedAction): Promise<str
         : [];
       const values = headers.length ? [headers, ...rows] : rows;
       if (values.length === 0 || values[0].length === 0) throw new Error('Table payload is empty.');
-      targetSlide.shapes.addTable(values.length, values[0].length, {
+      const tblShape = targetSlide.shapes.addTable(values.length, values[0].length, {
         left: 42,
         top: 160,
         width: 636,
         height: Math.min(300, 32 * values.length),
         values,
       });
+      if (tblShape?.load) tblShape.load('id');
       await context.sync();
+      if (tblShape?.id) {
+        PPT_ACTION_BACKUPS.set(action.id, { kind: 'inserted_table', slideIndex: idx, shapeId: String(tblShape.id) });
+      }
       return `Inserted native ${values.length}×${values[0].length} table on Slide ${idx + 1}.`;
     }
 
     if (action.action_type === 'powerpoint_manage_slides') {
       const op = String(action.payload?.operation || '');
-      const idx = Math.max(0, Math.min((action.payload?.targetIndex || 1) - 1, slides.items.length - 1));
+      const rawIdx = action.payload?.targetIndex ?? action.payload?.slideIndex;
+      const idx = resolveRequestedSlideIndex(action.payload, slides.items.length);
       const targetSlide = slides.items[idx];
       if (!targetSlide) throw new Error('Target slide not found.');
       if (op === 'delete') {
         // Never clamp a delete onto a different slide than the one asked for.
-        const requested = Number(action.payload?.targetIndex);
+        const requested = Number(rawIdx);
         if (!Number.isInteger(requested) || requested < 1 || requested > slides.items.length) {
-          throw new Error(`Slide ${action.payload?.targetIndex} does not exist (deck has ${slides.items.length}). Nothing was deleted.`);
+          throw new Error(`Slide ${rawIdx} does not exist (deck has ${slides.items.length}). Nothing was deleted.`);
         }
         // Snapshot the slide so Undo can re-insert it; without PowerPointApi 1.8 there is no snapshot, so refuse.
         if (!pptApiSupported('1.8') || typeof targetSlide.exportAsBase64 !== 'function') {
@@ -166,7 +263,12 @@ export async function applyPowerPointAction(action: ProposedAction): Promise<str
         const exported = targetSlide.exportAsBase64();
         await context.sync();
         const prevId = idx > 0 ? String(slides.items[idx - 1].id) : '';
-        DELETED_SLIDE_BACKUPS.set(action.id, { base64: String(exported.value), prevSlideId: prevId, position: idx + 1 });
+        PPT_ACTION_BACKUPS.set(action.id, {
+          kind: 'deleted_slide',
+          base64: String(exported.value),
+          prevSlideId: prevId,
+          position: idx + 1,
+        });
         targetSlide.delete();
         await context.sync();
         return `Deleted Slide ${idx + 1}. Undo re-inserts it until this pane is closed.`;
@@ -181,15 +283,24 @@ export async function applyPowerPointAction(action: ProposedAction): Promise<str
     }
 
     if (action.action_type === 'powerpoint_set_notes') {
-      const idx = Math.max(0, Math.min((action.payload?.targetIndex || 1) - 1, slides.items.length - 1));
+      const idx = resolveRequestedSlideIndex(action.payload, slides.items.length);
       const targetSlide = slides.items[idx];
       const notesText = String(action.payload?.notes || '');
       if (!targetSlide) throw new Error('Target slide not found.');
       if (!targetSlide.notesSlide) {
         throw new Error('Speaker notes editing is not exposed by this PowerPoint Office.js host version.');
       }
+      let prevNotes = '';
+      try {
+        targetSlide.notesSlide.notesTextFrame.textRange.load('text');
+        await context.sync();
+        prevNotes = String(targetSlide.notesSlide.notesTextFrame.textRange.text || '');
+      } catch {
+        // ignore if host cannot pre-read notes
+      }
       targetSlide.notesSlide.notesTextFrame.textRange.text = notesText;
       await context.sync();
+      PPT_ACTION_BACKUPS.set(action.id, { kind: 'updated_notes', slideIndex: idx, previousNotes: prevNotes });
       return `Updated Speaker Notes on Slide ${idx + 1}.`;
     }
 
@@ -222,8 +333,11 @@ export async function applyPowerPointAction(action: ProposedAction): Promise<str
       slides.load('items/id');
       await context.sync();
       targetSlide = slides.items[slides.items.length - 1];
+      if (targetSlide?.id) {
+        PPT_ACTION_BACKUPS.set(action.id, { kind: 'added_slide', slideId: String(targetSlide.id) });
+      }
     } else {
-      const idx = Math.max(0, Math.min((action.payload?.targetIndex || 1) - 1, slides.items.length - 1));
+      const idx = resolveRequestedSlideIndex(action.payload, slides.items.length);
       targetSlide = slides.items[idx];
     }
 

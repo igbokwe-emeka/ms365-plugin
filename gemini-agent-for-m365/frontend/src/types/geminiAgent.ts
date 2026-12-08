@@ -1,5 +1,5 @@
 export type HostApp = 'excel' | 'powerpoint' | 'word' | 'outlook';
-export type ProviderMode = 'gemini_agent' | 'local_sandbox' | 'vertex_ai' | 'gemini_api' | 'gemini_enterprise';
+export type ProviderMode = 'gemini_enterprise' | 'gemini_agent' | 'gemini_api' | 'local_sandbox';
 export type ActionStatus = 'pending' | 'applied' | 'reverted' | 'dismissed';
 export type ExecutionMode = 'step_by_step' | 'automatic';
 export type SharingScope = 'private' | 'team_acl';
@@ -111,6 +111,8 @@ export interface SkillDefinition {
   description: string;
   instructions: string;
   is_custom: boolean;
+  scope?: 'org' | 'personal';
+  owner_user_id?: string;
 }
 
 export interface ConnectorState {
@@ -129,6 +131,7 @@ export interface ProviderSettings {
   gemini_api_key: string;
   gemini_api_key_configured?: boolean;
   gcp_project: string;
+  gcp_project_number?: string;
   gcp_location: string;
   gemini_agent_id?: string;
   discovery_engine_id: string;
@@ -142,14 +145,15 @@ export interface ProviderSettings {
 
 export interface GeminiAgentStatus {
   connected: boolean;
+  provider?: string;
   project: string;
+  project_number?: string;
   location: string;
+  engine_id?: string;
   agent_id: string;
-  agent_name?: string;
-  base_agent?: string;
   display_name?: string;
-  ai_application?: string;
-  interactions_endpoint?: string;
+  stream_assist_endpoint?: string;
+  auth_mode?: string;
   error?: string;
 }
 

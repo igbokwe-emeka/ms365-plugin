@@ -65,7 +65,8 @@ class GoogleOAuthConfig:
 
     @property
     def redirect_uri(self) -> str:
-        return f"{self.public_base_url}/api/auth/google/callback"
+        explicit = os.environ.get("GEMINI_AGENT_GOOGLE_REDIRECT_URI", "").strip()
+        return explicit or f"{self.public_base_url}/api/auth/google/callback"
 
 
 def google_oauth_config() -> GoogleOAuthConfig | None:
@@ -118,6 +119,7 @@ def init_google_identity_tables() -> None:
             CREATE TABLE IF NOT EXISTS oauth_pending (
                 state TEXT PRIMARY KEY,
                 code_verifier TEXT NOT NULL,
+                redirect_uri TEXT NOT NULL DEFAULT '',
                 created_at REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS google_sessions (
@@ -131,6 +133,9 @@ def init_google_identity_tables() -> None:
             );
             """
         )
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(oauth_pending)").fetchall()}
+        if "redirect_uri" not in cols:
+            conn.execute("ALTER TABLE oauth_pending ADD COLUMN redirect_uri TEXT NOT NULL DEFAULT ''")
 
 
 # ---------------------------------------------------------------------------
@@ -142,20 +147,21 @@ def _pkce_pair() -> tuple[str, str]:
     return verifier, challenge
 
 
-def build_authorize_url(cfg: GoogleOAuthConfig) -> str:
+def build_authorize_url(cfg: GoogleOAuthConfig, redirect_uri: str | None = None) -> str:
     """Create a one-time ``state`` + PKCE verifier and return the Google consent URL."""
     state = secrets.token_urlsafe(32)
     verifier, challenge = _pkce_pair()
+    eff_redirect = (redirect_uri or cfg.redirect_uri).strip()
     now = time.time()
     with get_conn() as conn:
         conn.execute("DELETE FROM oauth_pending WHERE created_at < ?", (now - PENDING_TTL_SECONDS,))
         conn.execute(
-            "INSERT INTO oauth_pending (state, code_verifier, created_at) VALUES (?, ?, ?)",
-            (state, verifier, now),
+            "INSERT INTO oauth_pending (state, code_verifier, redirect_uri, created_at) VALUES (?, ?, ?, ?)",
+            (state, verifier, eff_redirect, now),
         )
     params = {
         "client_id": cfg.client_id,
-        "redirect_uri": cfg.redirect_uri,
+        "redirect_uri": eff_redirect,
         "response_type": "code",
         "scope": " ".join(SCOPES),
         "state": state,
@@ -171,13 +177,15 @@ def build_authorize_url(cfg: GoogleOAuthConfig) -> str:
     return f"{GOOGLE_AUTH_URL}?{urllib.parse.urlencode(params)}"
 
 
-def _pop_pending(state: str) -> str:
+def _pop_pending(state: str) -> tuple[str, str]:
     with get_conn() as conn:
-        row = conn.execute("SELECT code_verifier, created_at FROM oauth_pending WHERE state = ?", (state,)).fetchone()
+        row = conn.execute(
+            "SELECT code_verifier, redirect_uri, created_at FROM oauth_pending WHERE state = ?", (state,)
+        ).fetchone()
         conn.execute("DELETE FROM oauth_pending WHERE state = ?", (state,))
     if not row or (time.time() - float(row["created_at"])) > PENDING_TTL_SECONDS:
         raise GoogleAuthError("Sign-in request expired or was already used. Start sign-in again.")
-    return str(row["code_verifier"])
+    return str(row["code_verifier"]), str(row["redirect_uri"] or "")
 
 
 def _b64url_json(segment: str) -> dict[str, Any]:
@@ -215,7 +223,7 @@ def _identity_from_id_token(id_token: str, cfg: GoogleOAuthConfig) -> str:
 
 async def complete_sign_in(cfg: GoogleOAuthConfig, code: str, state: str) -> tuple[str, str]:
     """Exchange the authorization code; returns ``(app_session_token, user_email)``."""
-    verifier = _pop_pending(state)
+    verifier, stored_redirect = _pop_pending(state)
     async with httpx.AsyncClient(timeout=20.0, transport=HTTP_TRANSPORT) as client:
         resp = await client.post(
             GOOGLE_TOKEN_URL,
@@ -223,7 +231,7 @@ async def complete_sign_in(cfg: GoogleOAuthConfig, code: str, state: str) -> tup
                 "code": code,
                 "client_id": cfg.client_id,
                 "client_secret": cfg.client_secret,
-                "redirect_uri": cfg.redirect_uri,
+                "redirect_uri": stored_redirect or cfg.redirect_uri,
                 "grant_type": "authorization_code",
                 "code_verifier": verifier,
             },
@@ -342,10 +350,19 @@ def purge_expired_google_sessions() -> int:
 
 def dialog_result_page(payload: dict[str, Any]) -> str:
     """HTML for the Office dialog: hand the result to the task pane with messageParent, then close."""
-    data = json.dumps(payload).replace("<", "\\u003c")
+    import html
+
+    data = (
+        json.dumps(payload)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
     ok = bool(payload.get("authenticated"))
     heading = "Signed in. You can close this window." if ok else "Sign-in failed"
-    detail = "" if ok else str(payload.get("error", "")).replace("<", "&lt;").replace(">", "&gt;")
+    detail = "" if ok else html.escape(str(payload.get("error", "")))
     return f"""<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GeminiAgent sign-in</title>

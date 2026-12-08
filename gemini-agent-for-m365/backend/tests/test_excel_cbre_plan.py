@@ -31,7 +31,9 @@ client = TestClient(app)
 
 @pytest.fixture(scope="module")
 def cbre_fixtures(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
-    return generate_all_fixtures(FIXTURES_DIR)
+    # Never generate or mutate tracked fixtures in-place (RG-12); isolate per test run.
+    isolated_dir = tmp_path_factory.mktemp("cbre_fixtures")
+    return generate_all_fixtures(isolated_dir)
 
 
 # =============================================================================
@@ -564,9 +566,21 @@ def test_suite_l_recurring_memory_privacy_team_sharing_and_audit():
     assert revoke.status_code == 200
     assert client.get(f"/api/sessions/{sid}", headers={"X-GeminiAgent-User": "alisha.phillips@cbre.co.uk"}).status_code == 403
 
-    # EX-L04 / EX-L05: ZDR setting enabled & immutable compliance Audit Log captures events
-    st = client.get("/api/settings").json()
-    assert st["zero_data_retention"] is True
+    # EX-L04 / EX-L05 / RG-03: Toggling Zero Data Retention enforces zero SQLite persistence & Audit Log captures events
+    orig_st = client.get("/api/settings").json()
+    try:
+        zdr_st = client.put("/api/settings", json={**orig_st, "zero_data_retention": True}).json()
+        assert zdr_st["zero_data_retention"] is True
+        client.post(
+            f"/api/sessions/{sid}/upload",
+            headers={"X-GeminiAgent-User": "samuel.gilbert@cbre.co.uk"},
+            files={"file": ("zdr_check.txt", b"ephemeral", "text/plain")},
+        )
+        sess_after = client.get(f"/api/sessions/{sid}", headers={"X-GeminiAgent-User": "samuel.gilbert@cbre.co.uk"}).json()
+        assert sess_after["documents"] == []
+    finally:
+        client.put("/api/settings", json=orig_st)
+
     audit_events = client.get("/api/audit-log?limit=50").json()
     assert any(e["event_type"] == "sharing_updated" for e in audit_events)
     assert any(e["event_type"] == "model_memory_saved" for e in audit_events)

@@ -273,3 +273,28 @@ def log_auth_mode() -> None:
         logger.warning("Auth: trusting X-GeminiAgent-User header. Only safe behind an authenticating proxy.")
     else:
         logger.info("Auth: bearer-token mode (%d token(s) configured).", len(_token_entries()))
+
+
+def _detected_bind_host() -> str:
+    import sys
+
+    for idx, arg in enumerate(sys.argv):
+        if arg == "--host" and idx + 1 < len(sys.argv):
+            return sys.argv[idx + 1].strip()
+        if arg.startswith("--host="):
+            return arg.split("=", 1)[1].strip()
+    return (os.environ.get("UVICORN_HOST") or os.environ.get("HOST") or "").strip()
+
+
+def enforce_safe_network_bind(bind_host: str | None = None) -> None:
+    """Refuse to start open in local single-user mode when bound to a non-loopback interface (NFT-SEC-02)."""
+    if auth_mode() != "local_single_user":
+        return
+    if os.environ.get("GEMINI_AGENT_ALLOW_INSECURE_NETWORK_BIND", "").strip().lower() in ("1", "true", "yes"):
+        return
+    host = (bind_host if bind_host is not None else _detected_bind_host()).strip().lower()
+    if host and host not in ("127.0.0.1", "localhost", "::1"):
+        raise RuntimeError(
+            f"Refusing to bind in unauthenticated local single-user mode to '{host}'. "
+            "Configure GEMINI_AGENT_API_TOKENS, Entra ID SSO, or Google Identity, or bind to 127.0.0.1."
+        )

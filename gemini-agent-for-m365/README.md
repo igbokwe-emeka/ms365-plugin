@@ -7,6 +7,7 @@ For full documentation, see the root guides:
 - **[User Guide](../docs/USER_GUIDE.md)**
 - **[Architecture Guide & Claude Comparison](../docs/ARCHITECTURE.md)**
 - **[Implementation Details Guide](../docs/IMPLEMENTATION_DETAILS.md)**
+- **[Production Readiness & CBRE Advisory Test Plan](../docs/PRODUCTION_READINESS_AND_CBRE_TEST_PLAN.md)**
 - **[Excel Enterprise Test Plan](docs/EXCEL_TEST_PLAN.md)**
 
 ## Common Commands
@@ -24,6 +25,9 @@ npm run dev:https
 
 # Configure local trusted TLS certs & sideload into macOS Desktop Excel
 npm run setup:macos-excel
+
+# Build production M365 Admin Center manifests (rewrites localhost -> production HTTPS origin)
+GEMINI_AGENT_PUBLIC_URL=https://m365.example.com npm run build:manifests
 
 # Run automated tests
 npm run test:backend

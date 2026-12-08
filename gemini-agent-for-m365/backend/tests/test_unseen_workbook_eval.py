@@ -161,19 +161,18 @@ async def test_multi_step_tool_loop_reads_unseen_workbook_and_records_verified_p
 
 @pytest.mark.anyio
 @pytest.mark.skipif(
-    not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_CLOUD_PROJECT")),
-    reason="Set GEMINI_API_KEY or GOOGLE_CLOUD_PROJECT to run live unseen-workbook evaluation.",
+    not os.environ.get("GEMINI_API_KEY"),
+    reason="Set GEMINI_API_KEY to run direct Gemini API unseen-workbook tool-loop evaluation.",
 )
 async def test_live_provider_unseen_workbook_citations_match_cells(tmp_path: Path) -> None:
-    """Live evaluation (Section 5 #9): run real Gemini against an unseen workbook and verify cited cells exist."""
+    """Live evaluation (Section 5 #9): run real Gemini API against an unseen workbook and verify cited cells exist."""
     from google import genai
 
     wb_path = tmp_path / "Northgate_Logistics_Park.xlsx"
     truth = _build_unseen_workbook(wb_path)
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    project = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
-    client = genai.Client(api_key=api_key) if api_key else genai.Client(vertexai=True, project=project, location=os.environ.get("GOOGLE_CLOUD_LOCATION", "us-central1"))
-    model = os.environ.get("GEMINI_AGENT_MODEL", "gemini-2.5-flash")
+    model = os.environ.get("GEMINI_AGENT_MODEL", "gemini-3.1-pro-preview")
+    client = genai.Client(api_key=api_key)
 
     snap = OfficeContextSnapshot(
         host_app="excel",

@@ -70,7 +70,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, settings, on
               GeminiAgent · Cloud, Deployment &amp; Governance
             </h2>
             <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              Configure Google Cloud GeminiAgent (stateful Interactions API), Vertex AI, Gemini API, or Local Sandbox.
+              Configure Gemini Enterprise Agent (AssistantService.StreamAssist + Google Identity OAuth), Gemini API, or Local Sandbox.
             </div>
           </div>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="Close Settings">
@@ -123,18 +123,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, settings, on
                 <select
                   id="provider-select"
                   className="form-input"
-                  value={form.provider}
+                  value={form.provider === 'gemini_agent' ? 'gemini_enterprise' : form.provider}
                   onChange={(e) => setForm({ ...form, provider: e.target.value as ProviderMode })}
                 >
-                  <option value="gemini_enterprise">Gemini Enterprise agent — StreamAssist as the signed-in Google user</option>
-                  <option value="gemini_agent">GeminiAgent — Vertex AI Stateful Interactions API (Live Tool Loop)</option>
-                  <option value="vertex_ai">Google Cloud Vertex AI (Enterprise ADC · Live Tool Loop · ZDR)</option>
-                  <option value="gemini_api">Google Gemini API (Direct API Key · Live Tool Loop)</option>
+                  <option value="gemini_enterprise">Gemini Enterprise Agent — AssistantService.StreamAssist (Signed-in Google User)</option>
+                  <option value="gemini_api">Google Gemini API (Direct AI Studio Key · Developer Mode)</option>
                   <option value="local_sandbox">Local Sandbox Engine (Demo Mode Only — Offline Deterministic)</option>
                 </select>
               </div>
 
-              {form.provider === 'gemini_enterprise' && (
+              {(form.provider === 'gemini_enterprise' || form.provider === 'gemini_agent') && (
                 <>
                   <div className="form-field">
                     <label htmlFor="ge-proj">Google Cloud project ID</label>
@@ -144,6 +142,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, settings, on
                       placeholder="your-gcp-project-id"
                       value={form.gcp_project}
                       onChange={(e) => setForm({ ...form, gcp_project: e.target.value })}
+                    />
+                  </div>
+                  <div className="form-field">
+                    <label htmlFor="ge-proj-num">Google Cloud project number (optional · sent in X-Goog-User-Project)</label>
+                    <input
+                      id="ge-proj-num"
+                      className="form-input"
+                      placeholder="123456789012 (defaults to project ID when empty)"
+                      value={form.gcp_project_number || ''}
+                      onChange={(e) => setForm({ ...form, gcp_project_number: e.target.value })}
                     />
                   </div>
                   <div className="form-field">
@@ -170,91 +178,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, settings, on
                     </select>
                   </div>
                   <div className="form-field">
-                    <label htmlFor="ge-agent">Agent ID (e.g. Sobi; empty = default assistant)</label>
+                    <label htmlFor="ge-agent">Gemini Agent ID (optional; empty = default assistant)</label>
                     <input
                       id="ge-agent"
                       className="form-input"
-                      placeholder="agent id"
-                      value={form.gemini_enterprise_agent_id || ''}
-                      onChange={(e) => setForm({ ...form, gemini_enterprise_agent_id: e.target.value })}
+                      placeholder="agent id (agentsSpec.agentSpecs[0].agentId)"
+                      value={form.gemini_enterprise_agent_id || form.gemini_agent_id || ''}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          gemini_enterprise_agent_id: e.target.value,
+                          gemini_agent_id: e.target.value,
+                        })
+                      }
                     />
                   </div>
                   <p style={{ fontSize: 11, color: 'var(--text-muted)', margin: 0 }}>
-                    The model is chosen by the Gemini Enterprise agent, not here. Each user needs a Gemini Enterprise
+                    Calls <code>AssistantService.StreamAssist</code> on <code>discoveryengine.googleapis.com</code> directly as the
+                    signed-in Google user (scope <code>discoveryengine.assist.readwrite</code>). Each user needs a Gemini Enterprise
                     licence and the Discovery Engine User role.
                   </p>
-                </>
-              )}
-
-              {form.provider !== 'gemini_enterprise' && (
-              <div className="form-field">
-                <label htmlFor="model-select">GeminiAgent Model</label>
-                <select
-                  id="model-select"
-                  className="form-input"
-                  value={form.model}
-                  onChange={(e) => setForm({ ...form, model: e.target.value })}
-                >
-                  <option value="gemini-3.8-flash">gemini-3.8-flash (Recommended — Fast GeminiAgent Reasoning &amp; Multi-Tab Excel)</option>
-                  <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview (Deep Financial Modeling, Audit &amp; VBA Modernisation)</option>
-                  <option value="gemini-4-argon">gemini-4-argon (Next-Gen GeminiAgent Reasoning)</option>
-                  <option value="gemini-2.5-pro">gemini-2.5-pro (Vertex AI / Direct API)</option>
-                </select>
-              </div>
-              )}
-
-              {form.provider === 'gemini_api' && (
-                <div className="form-field">
-                  <label htmlFor="api-key">Gemini API Key</label>
-                  <input
-                    id="api-key"
-                    type="password"
-                    className="form-input"
-                    placeholder="AIza..."
-                    value={form.gemini_api_key}
-                    onChange={(e) => setForm({ ...form, gemini_api_key: e.target.value })}
-                  />
-                </div>
-              )}
-
-              {(form.provider === 'gemini_agent' || form.provider === 'vertex_ai') && (
-                <>
-                  <div className="form-field">
-                    <label htmlFor="gcp-proj">Google Cloud Project ID</label>
-                    <input
-                      id="gcp-proj"
-                      className="form-input"
-                      placeholder="your-gcp-project-id"
-                      value={form.gcp_project}
-                      onChange={(e) => setForm({ ...form, gcp_project: e.target.value })}
-                    />
-                  </div>
-                  <div className="form-field">
-                    <label htmlFor="gcp-loc">Region / Location</label>
-                    <input
-                      id="gcp-loc"
-                      className="form-input"
-                      placeholder={form.provider === 'gemini_agent' ? 'global' : 'us-central1'}
-                      value={form.gcp_location}
-                      onChange={(e) => setForm({ ...form, gcp_location: e.target.value })}
-                    />
-                  </div>
-                </>
-              )}
-
-              {form.provider === 'gemini_agent' && (
-                <>
-                  <div className="form-field">
-                    <label htmlFor="gemini-agent-agent-id">GeminiAgent Resource ID (optional)</label>
-                    <input
-                      id="gemini-agent-agent-id"
-                      className="form-input"
-                      placeholder="agent-resource-id (optional)"
-                      value={form.gemini_agent_id || ''}
-                      onChange={(e) => setForm({ ...form, gemini_agent_id: e.target.value })}
-                    />
-                  </div>
-
                   {agentStatus && (
                     <div
                       style={{
@@ -276,18 +219,52 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, settings, on
                       <div>
                         {agentStatus.connected ? (
                           <>
-                            <strong>Connected to GeminiAgent:</strong>{' '}
-                            <code>{agentStatus.project}/{agentStatus.agent_id}</code> ({agentStatus.base_agent}) · Stateful Interactions API live.
+                            <strong>Gemini Enterprise StreamAssist configured:</strong>{' '}
+                            <code>
+                              {agentStatus.project}/{agentStatus.engine_id}
+                              {agentStatus.agent_id ? `/${agentStatus.agent_id}` : ''}
+                            </code>{' '}
+                            ({agentStatus.location}) · auth={agentStatus.auth_mode || 'local'}
                           </>
                         ) : (
                           <>
-                            <strong>GeminiAgent status:</strong> {agentStatus.error || 'Not verified yet'}
+                            <strong>Gemini Enterprise status:</strong> {agentStatus.error || 'Not configured yet'}
                           </>
                         )}
                       </div>
                     </div>
                   )}
                 </>
+              )}
+
+              {form.provider !== 'gemini_enterprise' && form.provider !== 'gemini_agent' && (
+              <div className="form-field">
+                <label htmlFor="model-select">Gemini Model</label>
+                <select
+                  id="model-select"
+                  className="form-input"
+                  value={form.model}
+                  onChange={(e) => setForm({ ...form, model: e.target.value })}
+                >
+                  <option value="gemini-3.1-pro-preview">gemini-3.1-pro-preview (Recommended — Financial Modeling &amp; Audit)</option>
+                  <option value="gemini-2.5-pro">gemini-2.5-pro (Direct Gemini API)</option>
+                  <option value="gemini-2.5-flash">gemini-2.5-flash (Fast Reasoning)</option>
+                </select>
+              </div>
+              )}
+
+              {form.provider === 'gemini_api' && (
+                <div className="form-field">
+                  <label htmlFor="api-key">Gemini API Key</label>
+                  <input
+                    id="api-key"
+                    type="password"
+                    className="form-input"
+                    placeholder="AIza..."
+                    value={form.gemini_api_key}
+                    onChange={(e) => setForm({ ...form, gemini_api_key: e.target.value })}
+                  />
+                </div>
               )}
 
               <div

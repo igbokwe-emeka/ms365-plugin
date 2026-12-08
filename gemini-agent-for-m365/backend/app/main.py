@@ -4,6 +4,8 @@ import asyncio
 import io
 import json
 import logging
+import os
+import re
 import uuid
 import zipfile
 import xml.etree.ElementTree as ET
@@ -23,6 +25,7 @@ from .db import (
     can_user_access_session,
     clear_session_messages,
     create_session,
+    delete_session_documents,
     ensure_session,
     get_admin_policy,
     get_context_snapshots,
@@ -51,14 +54,16 @@ from .db import (
     update_shared_metrics,
     upsert_context_snapshot,
     utc_now,
+    zero_data_retention_enabled,
 )
-from .excel_intelligence import extract_eml_text_and_attachments
+from .excel_intelligence import extract_eml_text_and_attachments, inspect_vba_project
 from .models import (
     ActionStatusUpdate,
     AdminPolicy,
     ChatRequest,
     ChatResponse,
     CreateSkillRequest,
+    DirectChatRequest,
     ExportArtifactRequest,
     FeedbackRequest,
     HostApp,
@@ -73,7 +78,15 @@ from .skills_registry import create_skill, delete_skill, list_skills, update_ski
 from .gemini_agent_engine import get_gemini_agent_status, run_gemini_agent_turn
 from .config import demo_mode_enabled
 from .office_tools import TOOL_HOSTS
-from .security import Principal, auth_mode, get_principal, log_auth_mode, require_admin, resolve_principal
+from .security import (
+    Principal,
+    auth_mode,
+    enforce_safe_network_bind,
+    get_principal,
+    log_auth_mode,
+    require_admin,
+    resolve_principal,
+)
 from .telemetry import record_otel_event
 from .workspace_loader import load_full_bootstrap
 from .google_identity import (
@@ -119,6 +132,7 @@ _retention_task: asyncio.Task | None = None
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     global _retention_task
+    enforce_safe_network_bind()
     _retention_task = asyncio.create_task(_retention_loop())
     try:
         yield
@@ -238,8 +252,35 @@ class SessionHub:
 hub = SessionHub()
 
 
+MAX_EXTRACTED_TEXT_CHARS = 250_000
+MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024
+MAX_ZIP_ENTRIES = 5_000
+
+
+def _validate_zip_archive(raw: bytes) -> None:
+    """Guard OpenXML (.xlsx/.xlsm/.docx/.pptx) archives against zip-bomb decompression attacks (NFT-SEC-12)."""
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        infos = z.infolist()
+        if len(infos) > MAX_ZIP_ENTRIES:
+            raise HTTPException(status_code=413, detail=f"Archive contains too many entries ({len(infos)} > {MAX_ZIP_ENTRIES}).")
+        total_uncompressed = sum(max(0, zi.file_size) for zi in infos)
+        if total_uncompressed > MAX_ZIP_UNCOMPRESSED_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Archive uncompressed size ({total_uncompressed:,} bytes) exceeds 100 MiB safety limit.",
+            )
+
+
 def _extract_uploaded_text(filename: str, raw: bytes) -> str:
     lower = filename.lower()
+    if lower.endswith((".docx", ".xlsx", ".xlsm", ".pptx")):
+        try:
+            _validate_zip_archive(raw)
+        except HTTPException:
+            raise
+        except zipfile.BadZipFile:
+            raise HTTPException(status_code=400, detail=f"Uploaded file '{filename}' is not a valid OpenXML archive.")
+
     if lower.endswith(".eml"):
         try:
             eml = extract_eml_text_and_attachments(raw)
@@ -247,44 +288,76 @@ def _extract_uploaded_text(filename: str, raw: bytes) -> str:
             return (
                 f"Email Subject: {eml['subject']}\nFrom: {eml['from']}\nDate: {eml['date']}\n"
                 f"Attachments: {att_list}\n\n{eml['body']}"
-            )[:15000]
+            )[:MAX_EXTRACTED_TEXT_CHARS]
         except Exception:
             pass
     if lower.endswith((".txt", ".md", ".csv", ".json", ".xml", ".sql", ".py")):
-        return raw.decode("utf-8", errors="replace")[:15000]
+        return raw.decode("utf-8", errors="replace")[:MAX_EXTRACTED_TEXT_CHARS]
     if lower.endswith(".docx"):
         try:
             with zipfile.ZipFile(io.BytesIO(raw)) as z:
                 root = ET.fromstring(z.read("word/document.xml"))
-                return " ".join(el.text for el in root.iter() if el.tag.endswith("}t") and el.text)[:15000]
+                paras: list[str] = []
+                for p in root.iter():
+                    if p.tag.endswith("}p"):
+                        p_txt = "".join(t.text for t in p.iter() if t.tag.endswith("}t") and t.text).strip()
+                        if p_txt:
+                            paras.append(p_txt)
+                return "\n\n".join(paras)[:MAX_EXTRACTED_TEXT_CHARS]
         except Exception:
             pass
     if lower.endswith((".xlsx", ".xlsm")):
+        lines: list[str] = []
         try:
             import openpyxl
 
             wb = openpyxl.load_workbook(io.BytesIO(raw), data_only=True, read_only=True)
-            lines = [f"Workbook Sheets: {', '.join(wb.sheetnames)}"]
-            for sname in wb.sheetnames[:3]:
+            lines.append(f"Workbook Sheets ({len(wb.sheetnames)}): {', '.join(wb.sheetnames)}")
+            for sname in wb.sheetnames[:40]:
                 ws = wb[sname]
                 lines.append(f"\n[{sname}]")
-                for row in ws.iter_rows(max_row=25, max_col=10, values_only=True):
+                for row in ws.iter_rows(max_row=80, max_col=16, values_only=True):
                     vals = [str(v) for v in row if v is not None]
                     if vals:
-                        lines.append(" | ".join(vals[:8]))
+                        lines.append(" | ".join(vals[:12]))
             wb.close()
-            return "\n".join(lines)[:15000]
         except Exception:
             pass
+        if lower.endswith(".xlsm"):
+            try:
+                import tempfile
+
+                with tempfile.NamedTemporaryFile(suffix=".xlsm") as tmp_xlsm:
+                    tmp_xlsm.write(raw)
+                    tmp_xlsm.flush()
+                    vba_info = inspect_vba_project(Path(tmp_xlsm.name))
+                    if vba_info.get("has_vba_binary") or vba_info.get("procedures"):
+                        lines.append(
+                            f"\n[Static VBA Inspection — macro_executed=False, {vba_info.get('vba_binary_bytes', 0)} bytes]"
+                        )
+                        if vba_info.get("modules"):
+                            lines.append(f"Modules: {', '.join(vba_info['modules'])}")
+                        if vba_info.get("procedures"):
+                            lines.append(f"Procedures: {', '.join(vba_info['procedures'])}")
+                        for note in vba_info.get("doc_notes", [])[:20]:
+                            lines.append(str(note))
+            except Exception:
+                pass
+        if lines:
+            return "\n".join(lines)[:MAX_EXTRACTED_TEXT_CHARS]
     if lower.endswith(".pptx"):
         try:
             with zipfile.ZipFile(io.BytesIO(raw)) as z:
                 texts = []
-                for name in sorted(z.namelist()):
-                    if name.startswith("ppt/slides/slide") and name.endswith(".xml"):
-                        root = ET.fromstring(z.read(name))
-                        texts.append(" ".join(el.text for el in root.iter() if el.tag.endswith("}t") and el.text))
-                return "\n".join(texts)[:15000]
+                slide_files = sorted(
+                    [n for n in z.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml")],
+                    key=lambda n: int(re.search(r"slide(\d+)\.xml", n).group(1)) if re.search(r"slide(\d+)\.xml", n) else 0,
+                )
+                for idx_s, name in enumerate(slide_files, start=1):
+                    root = ET.fromstring(z.read(name))
+                    s_txt = " ".join(el.text for el in root.iter() if el.tag.endswith("}t") and el.text)
+                    texts.append(f"[Slide {idx_s}] {s_txt}")
+                return "\n".join(texts)[:MAX_EXTRACTED_TEXT_CHARS]
         except Exception:
             pass
     if lower.endswith(".pdf"):
@@ -292,18 +365,17 @@ def _extract_uploaded_text(filename: str, raw: bytes) -> str:
             from pypdf import PdfReader
 
             reader = PdfReader(io.BytesIO(raw))
-            pages = [page.extract_text() or "" for page in reader.pages[:40]]
+            pages = [page.extract_text() or "" for page in reader.pages[:150]]
             pdf_text = "\n\n".join(p.strip() for p in pages if p.strip())
             if pdf_text:
-                return pdf_text[:15000]
+                return pdf_text[:MAX_EXTRACTED_TEXT_CHARS]
         except Exception:
             pass
-        # Clean fallback for minimal/malformed PDFs with uncompressed literal Tj text operators
-        import re
+        import re as _re
 
-        literal_runs = re.findall(r"\(([^()\\]{2,})\)\s*Tj", raw.decode("latin-1", errors="ignore"))
+        literal_runs = _re.findall(r"\(([^()\\]{2,})\)\s*Tj", raw.decode("latin-1", errors="ignore"))
         if literal_runs:
-            return "\n".join(literal_runs)[:15000]
+            return "\n".join(literal_runs)[:MAX_EXTRACTED_TEXT_CHARS]
         return f"Uploaded PDF document: {filename} ({len(raw):,} bytes) — no extractable text layer."
     return f"Uploaded binary document: {filename} ({len(raw):,} bytes)"
 
@@ -315,7 +387,7 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "service": "GeminiAgent for Microsoft 365",
         "provider": s.get("provider", "local_sandbox"),
-        "model": s.get("model", "gemini-2.5-pro"),
+        "model": s.get("model", "gemini-3.1-pro-preview"),
         "demo_mode": demo_mode_enabled(),
         "auth_mode": auth_mode(),
         "timestamp": utc_now(),
@@ -340,7 +412,19 @@ def api_google_start() -> Any:
     return RedirectResponse(build_authorize_url(cfg), status_code=302)
 
 
+@app.get("/auth/start")
+def auth_start_alias() -> Any:
+    """Spec-compatible ``/auth/start`` OAuth entrypoint for Office.context.ui.displayDialogAsync."""
+    cfg = google_oauth_config()
+    if cfg is None:
+        return HTMLResponse(dialog_result_page({"authenticated": False, "error": "Google sign-in is not configured on the server."}), status_code=404)
+    explicit_redirect = os.environ.get("GEMINI_AGENT_GOOGLE_REDIRECT_URI", "").strip()
+    redirect_uri = explicit_redirect or f"{cfg.public_base_url}/auth/callback"
+    return RedirectResponse(build_authorize_url(cfg, redirect_uri=redirect_uri), status_code=302)
+
+
 @app.get("/api/auth/google/callback")
+@app.get("/auth/callback")
 async def api_google_callback(code: str = "", state: str = "", error: str = "") -> HTMLResponse:
     cfg = google_oauth_config()
     headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
@@ -525,6 +609,11 @@ async def api_push_context(
     return {"ok": True, "host_app": snapshot.host_app, "workbook_count": len(workbooks)}
 
 
+def _policy_allows(policy: dict[str, Any], flag_key: str, slug: str) -> bool:
+    disabled = {str(x).strip().lower() for x in (policy.get("disabled_features") or [])}
+    return bool(policy.get(flag_key, True)) and slug.lower() not in disabled
+
+
 @app.post("/api/sessions/{session_id}/chat", response_model=ChatResponse)
 async def api_chat(
     session_id: str,
@@ -534,7 +623,7 @@ async def api_chat(
     _require_session_access(session_id, principal)
     policy = get_admin_policy()
     effective_mode = req.execution_mode
-    if effective_mode == "automatic" and not policy.get("allow_automatic_mode", True):
+    if effective_mode == "automatic" and not _policy_allows(policy, "allow_automatic_mode", "automatic_mode"):
         effective_mode = "step_by_step"
     if req.context:
         upsert_context_snapshot(session_id, req.context.model_dump())
@@ -595,11 +684,6 @@ async def api_chat(
         assistant_message=assistant_msg,
         shared_metrics=shared_metrics,
     )
-
-
-def _policy_allows(policy: dict[str, Any], flag_key: str, slug: str) -> bool:
-    disabled = {str(x).strip().lower() for x in (policy.get("disabled_features") or [])}
-    return bool(policy.get(flag_key, True)) and slug.lower() not in disabled
 
 
 @app.post("/api/sessions/{session_id}/chat/stream")
@@ -744,6 +828,64 @@ async def api_chat_stream(
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
+@app.post("/api/chat")
+async def api_direct_chat_stream(
+    body: DirectChatRequest,
+    request: Request,
+    principal: Principal = Depends(get_principal),
+) -> StreamingResponse:
+    """Thin BFF SSE chat endpoint (``POST /api/chat``) accepting ``{ query, session, excelContext }``."""
+    prompt_text = (body.query or body.prompt).strip()
+    if not prompt_text:
+        raise HTTPException(status_code=422, detail="Missing 'query' or 'prompt' text.")
+
+    raw_session = (body.session_id or body.session or "").strip()
+    # If caller passed a Discovery Engine resource name (.../sessions/- or .../sessions/123), map to an add-in session id
+    if not raw_session or raw_session.endswith("/sessions/-"):
+        session_id = f"assist-{uuid.uuid4().hex}"
+    elif "/sessions/" in raw_session:
+        tail = raw_session.rsplit("/sessions/", 1)[-1]
+        session_id = re.sub(r"[^A-Za-z0-9_.-]", "-", f"assist-{tail}")[:80]
+    else:
+        session_id = raw_session
+
+    ctx = body.context
+    if ctx is None and isinstance(body.excelContext, dict) and body.excelContext:
+        ec = body.excelContext
+        sheet = str(ec.get("sheet") or "")
+        addr = str(ec.get("address") or "")
+        vals = ec.get("values") if isinstance(ec.get("values"), list) else []
+        forms = ec.get("formulas") if isinstance(ec.get("formulas"), list) else []
+        ctx = OfficeContextSnapshot(
+            host_app="excel",
+            file_name=str(ec.get("fileName") or ec.get("file_name") or "Active Workbook"),
+            active_view=sheet,
+            selection=addr,
+            summary=f"Selected {addr} on {sheet}" if sheet else f"Selected {addr}",
+            data={
+                "activeSheet": sheet,
+                "selectionGrid": {
+                    "address": addr,
+                    "rowCount": len(vals),
+                    "columnCount": len(vals[0]) if vals and isinstance(vals[0], list) else 0,
+                    "values": vals,
+                    "formulas": forms,
+                },
+            },
+        )
+
+    chat_req = ChatRequest(
+        prompt=prompt_text,
+        host_app=body.host_app,
+        skill_name=body.skill_name,
+        execution_mode=body.execution_mode,
+        context=ctx,
+        active_connectors=body.active_connectors,
+        time_zone=body.time_zone,
+    )
+    return await api_chat_stream(session_id=session_id, req=chat_req, request=request, principal=principal)
+
+
 @app.delete("/api/sessions/{session_id}/messages")
 async def api_clear_messages(
     session_id: str,
@@ -774,7 +916,7 @@ def api_submit_feedback(
     principal: Principal = Depends(get_principal),
 ) -> dict[str, Any]:
     _require_session_access(session_id, principal)
-    if not get_admin_policy().get("allow_feedback", True):
+    if not _policy_allows(get_admin_policy(), "allow_feedback", "feedback"):
         raise HTTPException(status_code=403, detail="Feedback is disabled by administrator policy.")
     ev = add_audit_event(
         session_id,
@@ -797,7 +939,17 @@ async def api_update_action_status(
     _require_session_access(session_id, principal, create=False)
     updated = update_action_status(session_id, action_id, body.status)
     if not updated:
-        raise HTTPException(status_code=404, detail="Action not found")
+        if zero_data_retention_enabled():
+            updated = {
+                "id": action_id,
+                "status": body.status,
+                "app": "excel",
+                "title": action_id,
+                "action_type": "zdr_ephemeral_action",
+                "payload": {},
+            }
+        else:
+            raise HTTPException(status_code=404, detail="Action not found")
 
     metrics = get_shared_metrics(session_id)
     if body.status == "applied":
@@ -836,7 +988,7 @@ async def api_upload_document(
     principal: Principal = Depends(get_principal),
 ) -> dict[str, Any]:
     _require_session_access(session_id, principal)
-    if not get_admin_policy().get("allow_uploads", True):
+    if not _policy_allows(get_admin_policy(), "allow_uploads", "uploads"):
         raise HTTPException(status_code=403, detail="File uploads are disabled by administrator policy.")
     raw = await file.read()
     if len(raw) > MAX_UPLOAD_BYTES:
@@ -869,6 +1021,50 @@ async def api_upload_document(
     )
     await hub.broadcast(session_id, {"type": "document_uploaded", "document": doc})
     return doc
+
+
+@app.delete("/api/sessions/{session_id}/documents")
+async def api_delete_all_documents(
+    session_id: str,
+    principal: Principal = Depends(get_principal),
+) -> dict[str, Any]:
+    if is_reserved_session_id(session_id) or get_session_meta(session_id) is None:
+        raise HTTPException(status_code=403 if is_reserved_session_id(session_id) else 404, detail="Session not found.")
+    if not (principal.is_admin or is_session_owner(session_id, principal.user_id)):
+        raise HTTPException(status_code=403, detail="Only the session owner or an admin can delete uploaded documents.")
+    deleted = delete_session_documents(session_id)
+    add_audit_event(
+        session_id,
+        "excel",
+        "documents_deleted",
+        f"User '{principal.user_id}' deleted {deleted} uploaded document(s)",
+        {"user_id": principal.user_id, "deleted_count": deleted},
+    )
+    await hub.broadcast(session_id, {"type": "documents_cleared"})
+    return {"ok": True, "session_id": session_id, "deleted_count": deleted}
+
+
+@app.delete("/api/sessions/{session_id}/documents/{doc_id}")
+async def api_delete_single_document(
+    session_id: str,
+    doc_id: str,
+    principal: Principal = Depends(get_principal),
+) -> dict[str, Any]:
+    if is_reserved_session_id(session_id) or get_session_meta(session_id) is None:
+        raise HTTPException(status_code=403 if is_reserved_session_id(session_id) else 404, detail="Session not found.")
+    if not (principal.is_admin or is_session_owner(session_id, principal.user_id)):
+        raise HTTPException(status_code=403, detail="Only the session owner or an admin can delete uploaded documents.")
+    deleted = delete_session_documents(session_id, doc_id=doc_id)
+    if deleted == 0:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    add_audit_event(
+        session_id,
+        "excel",
+        "document_deleted",
+        f"User '{principal.user_id}' deleted uploaded document '{doc_id}'",
+        {"user_id": principal.user_id, "doc_id": doc_id},
+    )
+    return {"ok": True, "session_id": session_id, "deleted": doc_id}
 
 
 @app.post("/api/models/memory")
@@ -907,24 +1103,29 @@ def api_get_model_memory(
 
 
 @app.get("/api/skills")
-def api_list_skills(host_app: str | None = None, _: Principal = Depends(get_principal)) -> list[dict[str, Any]]:
-    return [s.model_dump() for s in list_skills(host_app)]
+def api_list_skills(host_app: str | None = None, principal: Principal = Depends(get_principal)) -> list[dict[str, Any]]:
+    return [s.model_dump() for s in list_skills(host_app, user_id=principal.user_id)]
 
 
 @app.post("/api/skills")
-def api_create_skill(req: CreateSkillRequest, principal: Principal = Depends(require_admin)) -> dict[str, Any]:
-    if not get_admin_policy().get("allow_skill_authoring", True):
+def api_create_skill(req: CreateSkillRequest, principal: Principal = Depends(get_principal)) -> dict[str, Any]:
+    if not _policy_allows(get_admin_policy(), "allow_skill_authoring", "skill_authoring"):
         raise HTTPException(status_code=403, detail="Skill authoring is disabled by administrator policy.")
+    if req.scope == "org" and not principal.is_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Admin rights required to create organization-wide skills; set scope='personal' to save a personal skill.",
+        )
     try:
-        created = create_skill(req)
+        created = create_skill(req, owner_user_id=principal.user_id)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     add_audit_event(
         ADMIN_AUDIT_SESSION,
         req.apps[0] if req.apps else "excel",
         "skill_created",
-        f"User '{principal.user_id}' saved reusable SKILL.md '{created.slash_command}' across {', '.join(created.apps)}",
-        {"user_id": principal.user_id},
+        f"User '{principal.user_id}' saved {created.scope} SKILL.md '{created.slash_command}' across {', '.join(created.apps)}",
+        {"user_id": principal.user_id, "scope": created.scope},
     )
     return created.model_dump()
 
@@ -970,29 +1171,31 @@ def api_admin_analytics(days: int = 30, _: Principal = Depends(require_admin)) -
 
 
 @app.put("/api/skills/{skill_name}")
-def api_update_skill(skill_name: str, req: CreateSkillRequest, principal: Principal = Depends(require_admin)) -> dict[str, Any]:
+def api_update_skill(skill_name: str, req: CreateSkillRequest, principal: Principal = Depends(get_principal)) -> dict[str, Any]:
     if not _policy_allows(get_admin_policy(), "allow_skill_authoring", "skill_authoring"):
         raise HTTPException(status_code=403, detail="Skill authoring is disabled by administrator policy.")
+    if req.scope == "org" and not principal.is_admin:
+        raise HTTPException(status_code=403, detail="Admin rights required to update organization-wide skills.")
     try:
-        updated = update_skill(skill_name, req)
+        updated = update_skill(skill_name, req, owner_user_id=principal.user_id, is_admin=principal.is_admin)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     add_audit_event(
         ADMIN_AUDIT_SESSION,
         req.apps[0] if req.apps else "excel",
         "skill_updated",
-        f"Admin '{principal.user_id}' updated SKILL.md '/{skill_name}'",
-        {"user_id": principal.user_id, "skill_name": skill_name},
+        f"User '{principal.user_id}' updated {updated.scope} SKILL.md '/{skill_name}'",
+        {"user_id": principal.user_id, "skill_name": skill_name, "scope": updated.scope},
     )
     return updated.model_dump()
 
 
 @app.delete("/api/skills/{skill_name}")
-def api_delete_skill(skill_name: str, principal: Principal = Depends(require_admin)) -> dict[str, Any]:
+def api_delete_skill(skill_name: str, principal: Principal = Depends(get_principal)) -> dict[str, Any]:
     if not _policy_allows(get_admin_policy(), "allow_skill_authoring", "skill_authoring"):
         raise HTTPException(status_code=403, detail="Skill authoring is disabled by administrator policy.")
     try:
-        removed = delete_skill(skill_name)
+        removed = delete_skill(skill_name, owner_user_id=principal.user_id, is_admin=principal.is_admin)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     if not removed:
@@ -1001,7 +1204,7 @@ def api_delete_skill(skill_name: str, principal: Principal = Depends(require_adm
         ADMIN_AUDIT_SESSION,
         "excel",
         "skill_deleted",
-        f"Admin '{principal.user_id}' deleted SKILL.md '/{skill_name}'",
+        f"User '{principal.user_id}' deleted SKILL.md '/{skill_name}'",
         {"user_id": principal.user_id, "skill_name": skill_name},
     )
     return {"ok": True, "deleted": skill_name}
@@ -1077,6 +1280,13 @@ def api_download_manifest(filename: str) -> FileResponse:
 
 @app.websocket("/ws/session/{session_id}")
 async def ws_session(websocket: WebSocket, session_id: str) -> None:
+    # Enforce allowed WebSocket Origin when CORS_ORIGINS is not wildcard (NFT-SEC-06 / CSWSH defense).
+    origin = (websocket.headers.get("origin") or "").strip().rstrip("/")
+    if origin and CORS_ORIGINS != ["*"]:
+        allowed_origins = {o.strip().rstrip("/") for o in CORS_ORIGINS if o.strip()}
+        if origin not in allowed_origins:
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
     # Browsers cannot set Authorization on a WebSocket, so the token may come as ?token=.
     try:
         # JWT verification may fetch JWKS over the network; keep it off the event loop.

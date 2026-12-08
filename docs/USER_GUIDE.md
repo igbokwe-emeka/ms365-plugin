@@ -30,7 +30,7 @@ This guide walks end users, analysts, and Microsoft 365 administrators through i
 
 - **Unified Cross-App Session:** A single session ID (`default-deal-session` or any newly created thread) links all open Office taskpanes over WebSockets. Metrics updated in Excel immediately appear in PowerPoint, Word, and Outlook.
 - **Human-in-the-Loop Action Cards:** GeminiAgent never silently overwrites critical spreadsheets, memos, decks, or sends emails without your review. Every proposed change renders as an **Action Review Card** with an explicit badge (`Highlighted Cell Diffs`, `Native Tracked Changes`, `Slide Master Preview`, `Draft Only — Never Auto-Sent`) and **Apply / Revert / Dismiss** controls.
-- **Zero-Credential Sandbox vs. Live Cloud:** Out of the box, GeminiAgent runs on the deterministic **Local Sandbox Engine** so you can evaluate every workflow offline. At any time, switch in Settings to **Google Cloud GeminiAgent** (Vertex AI stateful Interactions API), **Vertex AI (ADC)**, or **Gemini API**.
+- **Zero-Credential Sandbox vs. Live Gemini Enterprise:** Out of the box (`npm run dev`), GeminiAgent runs on the deterministic **Local Sandbox Engine** so you can evaluate every workflow offline. In live cloud mode, the add-in signs users in with **Google Identity OAuth 2.0** (`Office.context.ui.displayDialogAsync`) and calls your **Gemini Enterprise** agent via `AssistantService.StreamAssist` (`discoveryengine.googleapis.com`) — never calling Vertex AI.
 
 ---
 
@@ -43,12 +43,12 @@ This guide walks end users, analysts, and Microsoft 365 administrators through i
 | **Python** | 3.11+ | Managed automatically via `uv` |
 | **`uv`** | Latest | Install from [docs.astral.sh/uv](https://docs.astral.sh/uv/) |
 | **Node.js & npm** | Node 18+ | Required for the React/Vite Office Add-in frontend |
-| **Google Cloud CLI** *(optional)* | Latest | Required only for live `gemini_agent` or `vertex_ai` modes (`gcloud auth application-default login`) |
+| **Gemini Enterprise + Google OAuth Client** *(for cloud)* | Latest | Web application OAuth 2.0 Client ID (`Internal` consent, scope `discoveryengine.assist.readwrite`) |
 
 ### Step 1: Clone & Install Dependencies
 
 ```bash
-git clone https://github.com/igbokwe-emeka/ms365-plugin.git
+git clone https://github.com/<your-org>/ms365-plugin.git
 cd ms365-plugin/gemini-agent-for-m365
 
 # Install Python backend dependencies
@@ -87,25 +87,30 @@ Key variables in `.env`:
 
 | Variable | Description | Example |
 | :--- | :--- | :--- |
-| `GEMINI_AGENT_PROVIDER` | Active engine: `local_sandbox`, `gemini_agent`, `vertex_ai`, `gemini_api`, or `gemini_enterprise` | `gemini_agent` |
-| `GEMINI_AGENT_MODEL` | Model ID to invoke | `gemini-2.5-pro` or `gemini-3.8-flash` |
-| `GOOGLE_CLOUD_PROJECT` | Your Google Cloud Project ID (for `gemini_agent` / `vertex_ai`) | `my-enterprise-gcp-project` |
-| `GOOGLE_CLOUD_LOCATION` | Vertex AI location (`global` for Interactions API, or regional like `us-central1`) | `global` |
-| `GEMINI_AGENT_ID` | Optional Vertex AI AgentService resource ID | *(optional)* |
-| `GEMINI_API_KEY` | Google AI Studio API key (used only when provider is `gemini_api`) | `AIza...` |
-| `GEMINI_AGENT_BACKEND_PORT` | Port for the FastAPI server | `8787` |
-| `GEMINI_AGENT_CORS_ORIGINS` | Comma-separated allowed CORS origins (`*` for local dev) | `https://localhost:3000` |
+| `GEMINI_AGENT_PROVIDER` | Active engine: `gemini_enterprise` (`gemini_agent` alias), `gemini_api`, or `local_sandbox` | `gemini_enterprise` |
+| `GOOGLE_CLOUD_PROJECT` | Google Cloud Project ID hosting the Gemini Enterprise engine | `my-enterprise-gcp-project` |
+| `GOOGLE_CLOUD_PROJECT_NUMBER` | Optional GCP Project Number sent in `X-Goog-User-Project` | `123456789012` |
+| `DISCOVERY_ENGINE_ID` | Gemini Enterprise app (engine) ID (`AssistantService.StreamAssist`) | `my-gemini-enterprise-app` |
+| `DISCOVERY_LOCATION` | Gemini Enterprise location (`global`, `us`, or `eu`) | `global` |
+| `GEMINI_ENTERPRISE_AGENT_ID` | Custom Gemini Agent ID inside Gemini Enterprise (`agentsSpec`) | *(optional)* |
+| `GEMINI_AGENT_GOOGLE_CLIENT_ID` / `SECRET` | Google OAuth 2.0 Web client (`Internal` consent, `discoveryengine.assist.readwrite`) | *(required for Google Sign-In)* |
+| `GEMINI_AGENT_PUBLIC_BASE_URL` | Public HTTPS origin serving the taskpane & `/auth/callback` | `https://localhost:3000` |
+| `GEMINI_AGENT_GOOGLE_REDIRECT_URI` | Optional explicit OAuth redirect URI override (`/auth/callback` or `/api/auth/google/callback`) | *(optional)* |
+| `GEMINI_AGENT_TOKEN_ENC_KEY` | Fernet encryption key for server-side Google OAuth tokens at rest | *(required w/ Google OAuth)* |
+| `GEMINI_API_KEY` | Google AI Studio API key (used only in developer `gemini_api` mode) | `AIza...` |
+| `GEMINI_AGENT_ZERO_DATA_RETENTION` | Ephemeral mode (`1` skips SQLite content & `assist_sessions` writes) | `0` |
+| `GEMINI_AGENT_BACKEND_PORT` | Port for the FastAPI server (auto-forwarded by Vite proxy) | `8787` |
+| `GEMINI_AGENT_CORS_ORIGINS` | Comma-separated allowed HTTP/WS origins | `https://localhost:3000` |
 
-> **Automatic Provider Detection:** If `GEMINI_AGENT_PROVIDER` is not explicitly set, GeminiAgent automatically selects `gemini_agent` when `GOOGLE_CLOUD_PROJECT` is present, `gemini_api` when `GEMINI_API_KEY` is present, and `local_sandbox` otherwise.
+> **Automatic Provider Detection:** If `GEMINI_AGENT_PROVIDER` is not explicitly set, GeminiAgent selects `gemini_enterprise` when `GOOGLE_CLOUD_PROJECT` and `DISCOVERY_ENGINE_ID` are set, `gemini_api` when `GEMINI_API_KEY` is present, and `local_sandbox` otherwise.
 
 ### Option B: Interactive Settings Modal
 
 1. Click the **Settings (⚙)** icon in the top-right corner of the GeminiAgent sidebar.
 2. Under **Cloud Backend**, select your provider:
-   - **GeminiAgent — Vertex AI Stateful Interactions API:** Uses your GCP Project ID + Application Default Credentials (`gcloud auth application-default login`) with server-side stateful memory (`store: true` + `previous_interaction_id`).
-   - **Google Cloud Vertex AI (ADC):** Uses standard Vertex AI `google-genai` SDK with Zero Data Retention.
-   - **Google Gemini API:** Uses a direct API key (masked as `AIza••••••••XXXX` in all API responses).
-   - **Local Sandbox Engine:** Deterministic offline engine for instant demos, CI testing, and zero-credential evaluation.
+   - **Gemini Enterprise Agent (`AssistantService.StreamAssist`):** Calls `https://{location-}discoveryengine.googleapis.com/v1/.../assistants/default_assistant:streamAssist` directly as the signed-in Google Workspace user (via `Office.context.ui.displayDialogAsync` OAuth 2.0 + PKCE) with real-time SSE token streaming, `sessionInfo.session` multi-turn memory, `invokedSkills` / `invocationTools` pills, `connectorAuthErrors` prompts, and explicit **"Insert into selected cells"** reviewable actions.
+   - **Google Gemini API (Developer Mode):** Uses a direct Google AI Studio API key (masked as `AIza••••••••XXXX` in all API responses).
+   - **Local Sandbox Engine:** Deterministic offline engine (`GEMINI_AGENT_DEMO_MODE=1`) for instant demos and CI testing.
 3. Click **Save Cloud Configuration**.
 
 ---
@@ -143,8 +148,11 @@ Then open **Microsoft Excel for Mac** → **Home** or **Insert** tab → **Add-i
 ### Enterprise-Wide Deployment (Microsoft 365 Admin Center)
 
 1. Host the built frontend (`frontend/dist`) and FastAPI backend behind your corporate HTTPS domain (e.g., `https://gemini-agent.yourcompany.com`).
-2. Replace `https://localhost:3000` in `manifests/unified-manifest.json` with your production HTTPS URL.
-3. Package and upload `unified-manifest.json` in **Microsoft 365 Admin Center → Settings → Integrated Apps** to deploy GeminiAgent simultaneously to Excel, Word, PowerPoint, and Outlook for selected Entra ID groups or the entire organization.
+2. Generate zero-localhost production manifests with one command:
+   ```bash
+   GEMINI_AGENT_PUBLIC_URL=https://gemini-agent.yourcompany.com npm run build:manifests
+   ```
+3. Upload `manifests/dist/unified-manifest.json` in **Microsoft 365 Admin Center → Settings → Integrated Apps** to deploy GeminiAgent simultaneously to Excel, Word, PowerPoint, and Outlook for selected Entra ID groups or the entire organization.
 
 ---
 
@@ -203,38 +211,39 @@ GeminiAgent supports portable, Git-versionable **`SKILL.md`** playbooks invoked 
 | `/executive-inbox-triage` | Outlook | Prioritize executive inbox threads, detect calendar conflicts, and draft safe responses |
 | `/m365-cross-app-briefing` | Excel, PowerPoint, Word, Outlook | Synthesize a unified cross-app executive briefing across all active documents and emails |
 
-### Creating a Custom Team Skill
+### Creating Personal & Organization Skills
 
-1. Click the **Skills** icon in the sidebar header.
-2. Click **New Custom Skill**, provide a **Name** (automatically slugified to `/my-skill`), **Title**, **Target Apps**, **Description**, and **Markdown Instructions**.
-3. Click **Save Skill**. It is written directly to `gemini-agent-for-m365/skills/<slug>/SKILL.md` and becomes immediately available across the selected apps.
-4. Custom skills can be edited or deleted at any time; built-in governed skills are protected against accidental overwrite or deletion.
+1. Click **Save Skill** directly on any prompt bubble in chat (saves a **Personal Skill** in one click), or open **Skills → Save Workflow as Skill**.
+2. Choose a **Skill Scope**:
+   - **Personal Skill (`scope: "personal"`, default):** Stored per-user in SQLite (`user_skills`) and visible only to you — **no administrator rights required**.
+   - **Organization Skill (`scope: "org"`):** Written to `gemini-agent-for-m365/skills/<slug>/SKILL.md` for all users — **requires administrator rights**.
+3. Custom skills can be updated or deleted at any time; built-in governed skills are protected against overwrite or deletion (`HTTP 403`).
 
 ---
 
 ## 8. Enterprise Connectors & Grounding
 
-Toggle grounding connectors from the sidebar to inject live context into every prompt:
+Toggle grounding connectors from the sidebar (admin-managed) or use **Connect Microsoft Graph** under **Settings → Install in Microsoft 365**:
 
-- **Workspace File Mount:** Reads live `.xlsm` and `.pptx` files from `GEMINI_AGENT_WORKSPACE_ROOT`.
-- **GeminiAgent Sandbox & QA Compiler:** Runs deterministic OpenXML compilation and formula/layout verification on exported artifacts.
-- **Microsoft 365 Graph & MCP:** Federated ACL-aware context from Outlook Mail, Calendar Free/Busy, and SharePoint.
-- **BigQuery / CRE Comps MCP:** Live market comps, debt spreads, and benchmark metrics.
-- **NotebookLM Enterprise / Dataroom:** Zero-data-retention citation-grounded lease abstracts and legal redlines.
+- **Microsoft Graph (Browser-Side Mail & Calendar):** Signs in via Entra ID (`VITE_ENTRA_CLIENT_ID`) directly inside the task pane using least-privilege scopes (`Mail.ReadWrite`, `Calendars.Read`, `User.Read` — **never** `Mail.Send`). Graph tokens stay in the browser and never touch the backend.
+- **Gemini Enterprise Connectors:** When using the `gemini_enterprise` provider, `StreamAssist` queries all enterprise data stores authorized by the signed-in Google Workspace user.
+- **External MCP Connectors:** Toggleable grounding slots (`m365_graph_mcp`, `bigquery_cre_mcp`, `notebooklm_enterprise`) report `needs_config` honestly in live mode unless live endpoints are configured.
 
 ---
 
 ## 9. Execution Modes, Privacy, Team ACLs & Audit Log
 
 - **Step-by-Step vs. Automatic Mode:**
-  - **Step-by-Step (Default):** Every action requires explicit human approval before writing to Office.
-  - **Automatic Mode:** Low-risk, read-only, or pre-approved non-destructive actions can be streamlined while hard guardrails (protected sheets, Outlook draft-only safety) remain strictly enforced.
-- **Private-by-Default Sessions & Team ACL Sharing:**
-  - Every session and recurring workbook memory entry is **private to its owner** (`X-GeminiAgent-User` header) by default.
-  - Only the session owner can toggle **Team ACL Sharing** (`PUT /api/sessions/{id}/sharing`) and specify explicit collaborator IDs. Unauthorized users receive `HTTP 403`.
-- **Zero Data Retention (ZDR) & Audit Log:**
-  - ZDR is enabled by default for cloud providers.
-  - Every chat turn, setting change, document upload, sharing change, action approval/revert, and artifact export is logged in **Settings → Audit Log** (`GET /api/audit-log`).
+  - **Step-by-Step (Default):** Every action pauses for explicit human approval (with per-cell checkboxes in Excel).
+  - **Automatic Mode:** Auto-applies `≤ 10` unlocked Excel input updates or read-only audit highlights **only** when grounded in live reads and free of untrusted external text. Formula writes, structural ops, protected cells, Word/PPT/Outlook actions, and turns containing untrusted external content always pause for manual review.
+- **Private-by-Default Sessions, Document Deletion & Team ACL Sharing:**
+  - Every session and recurring `model_memory` entry defaults to `private` (owner-only).
+  - Uploaded session documents can be removed individually (`×` button on document chips / `DELETE /api/sessions/{id}/documents/{doc_id}`) or cleared in bulk.
+  - Only the session owner can share a session (`PUT /api/sessions/{id}/sharing`) with **explicitly named** collaborator IDs/emails (`*` wildcards are rejected with `HTTP 422`).
+- **True Zero Data Retention (ZDR), Admin Policy & Audit Log:**
+  - By default (`zero_data_retention: false`), sessions retain history for `retention_days` (default `30` days, configurable in **Settings → Admin Policy**).
+  - Toggling **`zero_data_retention: true`** immediately purges stored SQLite content (`messages`, `context_snapshots`, `workbook_contexts`, `documents`, `assist_sessions`), and skips SQLite content and `assist_sessions` writes on subsequent turns.
+  - Admins can also toggle feature gates (`allow_uploads`, `allow_automatic_mode`, `allow_skill_authoring`, `allow_cross_app`, `allow_feedback`) in **Settings → Admin Policy**.
 
 ---
 
@@ -249,7 +258,8 @@ From the sidebar or API (`POST /api/export/{xlsx|docx|pptx}`), you can compile a
 
 ## 11. Troubleshooting & FAQ
 
-- **Backend won't start / port 8787 in use:** Set `GEMINI_AGENT_BACKEND_PORT=8899` in `.env` and update the Vite proxy target if needed.
-- **"GCP Project ID not configured" warning in live mode:** Set `GOOGLE_CLOUD_PROJECT` in `.env` (or Settings → Cloud Backend) and run `gcloud auth application-default login`. If cloud auth is unavailable, GeminiAgent automatically falls back to the **Local Sandbox Engine** so your workflow never breaks.
+- **Backend won't start / port 8787 in use:** Set `GEMINI_AGENT_BACKEND_PORT=8899` — both `start.sh` and `frontend/vite.config.ts` read `GEMINI_AGENT_BACKEND_PORT` automatically.
+- **"No answer generated" in live Office mode (`npm run dev:https`):** Live Office mode (`GEMINI_AGENT_DEMO_MODE=0`) never fabricates scripted answers when a cloud provider is unconfigured or unreachable. Set `GOOGLE_CLOUD_PROJECT` (and run `gcloud auth application-default login`), configure `DISCOVERY_ENGINE_ID` + Google Sign-In, or set `GEMINI_API_KEY`.
+- **"Refusing to bind in unauthenticated local single-user mode":** Binding Uvicorn to `0.0.0.0` requires configuring authentication (`GEMINI_AGENT_GOOGLE_CLIENT_ID`, `GEMINI_AGENT_ENTRA_TENANT_ID`, or `GEMINI_AGENT_API_TOKENS`). For local development, bind to `127.0.0.1`.
 - **Office Add-in shows blank white panel on macOS/Web:** Ensure `npm run dev:https` is running and visit `https://localhost:3000/taskpane.html` directly in your browser once to verify the local TLS certificate is trusted.
 - **Resetting local state:** Delete `gemini-agent-for-m365/backend/data/gemini_agent_m365.db` and restart the backend; SQLite will re-initialize cleanly on startup.

@@ -44,11 +44,11 @@ const NARRATION_BEATS = {
   ew_03_ribbon_open:
     'Excel immediately mounts the GeminiAgent sparkle icon and Ask GeminiAgent button right on the Home ribbon with the GeminiAgent is ready notification. Clicking Ask GeminiAgent launches the live Office.js task pane directly inside Excel.',
   ew_04_settings_live:
-    'Notice the sidebar confirms Live Office.js Excel and GeminiAgent Live. Opening the Settings gear verifies our live connection to Gemini Agent in Google Cloud project Google Cloud, using Gemini 3.8 Flash on the stateful Interactions API with Zero Data Retention enabled.',
+    'Notice the sidebar confirms Live Office.js Excel and Gemini Enterprise. Opening the Settings gear verifies our live connection to Gemini Enterprise via AssistantService StreamAssist as the signed-in Google Workspace user with Zero Data Retention enabled.',
   ew_05_live_turn_start:
-    'Now let us run a live turn directly against Gemini Agent in Google Cloud. We start a fresh thread using the plus icon and trigger a plus twenty-five basis point Exit Cap stress test, instructing GeminiAgent to preserve every live formula.',
+    'Now let us run a live turn directly against our Gemini Enterprise agent. We start a fresh thread using the plus icon and trigger a plus twenty-five basis point Exit Cap stress test, instructing GeminiAgent to preserve every live formula.',
   ew_05_live_turn_wait:
-    'GeminiAgent reads the live Excel workbook state through Office.js and calls the Vertex AI v1beta1 Interactions endpoint in Google Cloud with stateful memory enabled, so downstream analysis automatically carries these underwriting metrics.',
+    'GeminiAgent reads the bounded Excel selection through Office.js and streams AssistantService StreamAssist chunks from Gemini Enterprise with session continuity enabled, so downstream analysis automatically carries these underwriting metrics.',
   ew_05_live_turn_done:
     'The live Gemini Agent response returns inside Excel with zero fallback, complete with clickable cell citations, structured review cards, and passing QA verification.',
   ew_06a_provenance_jump:

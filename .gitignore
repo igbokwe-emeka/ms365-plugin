@@ -16,7 +16,9 @@ __pycache__/
 gemini-agent-for-m365/backend/data/*.db
 gemini-agent-for-m365/backend/data/exports/
 
-# Local secrets & TLS certs
+# Local secrets, IDE scratch & TLS certs
+.claude/
+output/
 .env
 .env.*
 !.env.example

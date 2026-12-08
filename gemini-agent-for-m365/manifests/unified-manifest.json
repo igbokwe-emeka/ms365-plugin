@@ -9,13 +9,13 @@
   },
   "developer": {
     "name": "Google Cloud · GeminiAgent",
-    "websiteUrl": "https://cloud.google.com/vertex-ai",
+    "websiteUrl": "https://cloud.google.com/gemini-enterprise",
     "privacyUrl": "https://cloud.google.com/terms/cloud-privacy-notice",
     "termsOfUseUrl": "https://cloud.google.com/terms"
   },
   "description": {
     "short": "Work without the window shuffle. GeminiAgent works inside Excel, PowerPoint, Word, and Outlook.",
-    "full": "GeminiAgent embeds directly into Excel, PowerPoint, Word, and Outlook with one shared cross-app stateful Interactions conversation, reviewable edits (cell diffs, Word Tracked Changes, slide previews, Outlook draft-only compose), reusable SKILL.md workflows, and enterprise zero-data-retention guardrails."
+    "full": "GeminiAgent embeds directly into Excel, PowerPoint, Word, and Outlook, calling your Gemini Enterprise agent via AssistantService.StreamAssist as the signed-in Google user, with reviewable edits (cell diffs, Word Tracked Changes, slide previews, Outlook draft-only compose), reusable SKILL.md workflows, and enterprise zero-data-retention guardrails."
   },
   "icons": {
     "outline": "https://localhost:3000/icons/gemini-agent-outline-32.png",

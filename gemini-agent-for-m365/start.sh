@@ -35,9 +35,9 @@ fi
 ) &
 BACKEND_PID=$!
 
-# Wait for backend health
+# Wait for backend health (bypass any workstation HTTP_PROXY for loopback)
 for _ in $(seq 1 30); do
-  if curl -sf "http://127.0.0.1:${BACKEND_PORT}/api/health" >/dev/null 2>&1; then
+  if curl -sf --noproxy '*' "http://127.0.0.1:${BACKEND_PORT}/api/health" >/dev/null 2>&1; then
     break
   fi
   sleep 0.3

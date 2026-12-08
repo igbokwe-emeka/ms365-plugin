@@ -1,4 +1,5 @@
 import type { HostApp } from '../types/geminiAgent';
+import { readColorCodedGrid } from './excelAdapter';
 import { readOutlookContext } from './outlookAdapter';
 import {
   graphFindMeetingTimes,
@@ -74,18 +75,44 @@ export async function executeLiveOfficeTool(
         const sheetName = String(args.sheet || '');
         const rangeAddr = String(args.range_address || 'A1:J20');
         return await Excel.run(async (context: any) => {
-          const ws = sheetName
+          let ws = sheetName
             ? context.workbook.worksheets.getItemOrNullObject(sheetName)
             : context.workbook.worksheets.getActiveWorksheet();
           ws.load('name,visibility');
           await context.sync();
+
+          // Support workbook-scoped Named Ranges (e.g. LPNetIRR) even when sheet is blank or points to another sheet
+          let rawRng: any = null;
+          const looksLikeNamedId = /^[A-Za-z_][A-Za-z0-9_.]*$/.test(rangeAddr) && !/^[A-Za-z]{1,3}\d+$/.test(rangeAddr);
+          if ((ws.isNullObject || looksLikeNamedId) && typeof context.workbook.names?.getItemOrNullObject === 'function') {
+            try {
+              const named = context.workbook.names.getItemOrNullObject(rangeAddr);
+              named.load('isNullObject,formula');
+              await context.sync();
+              if (!named.isNullObject && typeof named.getRangeOrNullObject === 'function') {
+                const nrng = named.getRangeOrNullObject();
+                nrng.load('isNullObject,address,rowCount,columnCount');
+                nrng.worksheet.load('name,visibility');
+                await context.sync();
+                if (!nrng.isNullObject) {
+                  ws = nrng.worksheet;
+                  rawRng = nrng;
+                }
+              }
+            } catch {
+              // fall back to worksheet.getRange below
+            }
+          }
+
           if (ws.isNullObject || String(ws.visibility || '').toLowerCase() === 'veryhidden') {
             return { ok: false, error: `Sheet '${sheetName}' not found or VeryHidden.` };
           }
-          // Load ONLY dimensions first so huge requests like A:Z never freeze Excel before bounding
-          const rawRng = ws.getRange(rangeAddr);
-          rawRng.load('address,rowCount,columnCount');
-          await context.sync();
+          if (!rawRng) {
+            // Load ONLY dimensions first so huge requests like A:Z never freeze Excel before bounding
+            rawRng = ws.getRange(rangeAddr);
+            rawRng.load('address,rowCount,columnCount');
+            await context.sync();
+          }
 
           const totalRows = Number(rawRng.rowCount || 0);
           const totalCols = Number(rawRng.columnCount || 0);
@@ -175,10 +202,21 @@ export async function executeLiveOfficeTool(
           const loaded = addresses.slice(0, 50).map((addr) => {
             const rng = ws.getRange(addr);
             rng.load('address,formulas,format/protection/locked');
-            if (checkValidation) rng.dataValidation.load('type,rule');
             return { addr, rng };
           });
           await context.sync();
+          let dvLoaded = false;
+          if (checkValidation && loaded.length > 0) {
+            try {
+              for (const { rng } of loaded) {
+                if (rng.dataValidation?.load) rng.dataValidation.load('type,rule');
+              }
+              await context.sync();
+              dvLoaded = true;
+            } catch {
+              dvLoaded = false;
+            }
+          }
           return {
             ok: true,
             sheet: ws.name,
@@ -192,7 +230,7 @@ export async function executeLiveOfficeTool(
                 locked,
                 isFormula,
                 canEdit: !(sheetProtected && locked) && !isFormula,
-                dataValidationType: checkValidation ? (rng.dataValidation?.type || 'None') : 'Unsupported',
+                dataValidationType: dvLoaded ? (rng.dataValidation?.type || 'None') : 'Unsupported',
               };
             }),
           };
@@ -290,10 +328,23 @@ export async function executeLiveOfficeTool(
             return { ws, tbls };
           });
           await context.sync();
-          const tables: Array<{ sheet: string; name: string }> = [];
+          const tables: Array<{ sheet: string; name: string; address?: string; headers?: string[] }> = [];
           for (const { ws, tbls } of tableLoads) {
             for (const t of tbls.items || []) {
-              tables.push({ sheet: ws.name, name: String(t.name || '') });
+              let tAddr = '';
+              let tHeaders: string[] = [];
+              try {
+                const tr = t.getRange?.();
+                const hr = t.getHeaderRowRange?.();
+                if (tr) tr.load('address');
+                if (hr) hr.load('values');
+                if (tr || hr) await context.sync();
+                if (tr?.address) tAddr = String(tr.address);
+                if (Array.isArray(hr?.values?.[0])) tHeaders = hr.values[0].map((x: any) => String(x ?? ''));
+              } catch {
+                // optional metadata
+              }
+              tables.push({ sheet: ws.name, name: String(t.name || ''), address: tAddr, headers: tHeaders });
             }
           }
           return {
@@ -310,43 +361,251 @@ export async function executeLiveOfficeTool(
 
       if (toolName === 'trace_precedents') {
         const sheetName = String(args.sheet || '');
-        const addr = String(args.addr || 'A1');
+        const addr = String(args.addr || args.address || 'A1');
+        const maxDepth = Math.max(1, Math.min(3, Number(args.depth || 2)));
         return await Excel.run(async (context: any) => {
+          const wb = context.workbook;
           const ws = sheetName
-            ? context.workbook.worksheets.getItemOrNullObject(sheetName)
-            : context.workbook.worksheets.getActiveWorksheet();
+            ? wb.worksheets.getItemOrNullObject(sheetName)
+            : wb.worksheets.getActiveWorksheet();
           ws.load('name,visibility');
+          let namedMap = new Map<string, string>();
+          if (wb.names?.load) {
+            try {
+              wb.names.load('items/name,items/formula');
+            } catch {
+              // ignore
+            }
+          }
+          await context.sync();
+          if (ws.isNullObject || String(ws.visibility || '').toLowerCase() === 'veryhidden') {
+            return { ok: false, error: `Sheet '${sheetName}' not found or VeryHidden.` };
+          }
+          for (const nm of wb.names?.items || []) {
+            if (nm?.name && nm?.formula) {
+              namedMap.set(String(nm.name).toLowerCase(), String(nm.formula).replace(/^=/, ''));
+            }
+          }
+
+          const supportsTrace = excelApiSupported('1.12');
+          const parseFormulaRefs = (curSheet: string, fml: string): string[] => {
+            const out = new Set<string>();
+            if (!fml || !fml.startsWith('=')) return [];
+            const a1Matches =
+              fml.match(/(?:'[^']+'|[A-Za-z0-9_]+)?!\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?|\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?/g) || [];
+            for (const m of a1Matches) {
+              if (m.includes('!')) out.add(m);
+              else out.add(`${curSheet}!${m}`);
+            }
+            const idTokens = fml.match(/[A-Za-z_][A-Za-z0-9_.]*/g) || [];
+            for (const tok of idTokens) {
+              const target = namedMap.get(tok.toLowerCase());
+              if (target) out.add(target);
+            }
+            return Array.from(out);
+          };
+
+          const inspectDirect = async (targetSheet: string, targetAddr: string) => {
+            const tws = wb.worksheets.getItemOrNullObject(targetSheet);
+            tws.load('name,visibility');
+            await context.sync();
+            if (tws.isNullObject || String(tws.visibility || '').toLowerCase() === 'veryhidden') return null;
+            const c = tws.getRange(targetAddr);
+            c.load('address,values,formulas');
+            await context.sync();
+            const fml = String(c.formulas?.[0]?.[0] ?? '');
+            const val = c.values?.[0]?.[0] ?? null;
+            const refs = new Set<string>(parseFormulaRefs(tws.name, fml));
+            let usedNative = false;
+            if (supportsTrace && typeof c.getDirectPrecedents === 'function') {
+              try {
+                const precObj = c.getDirectPrecedents();
+                precObj.areas.load('items/address');
+                await context.sync();
+                for (const a of precObj?.areas?.items || []) {
+                  if (a?.address) {
+                    refs.add(String(a.address));
+                    usedNative = true;
+                  }
+                }
+              } catch {
+                // Excel throws ItemNotFound when formula references only Named Ranges or constants; parsed refs still cover it!
+              }
+            }
+            return {
+              sheet: tws.name,
+              addr: String(c.address),
+              value: val,
+              formula: fml.startsWith('=') ? fml : null,
+              directPrecedents: Array.from(refs),
+              usedNative,
+            };
+          };
+
+          const root = await inspectDirect(ws.name, addr);
+          if (!root) return { ok: false, error: `Could not inspect '${ws.name}'!${addr}.` };
+
+          const hops: Array<{ hop: number; cell: string; formula: string | null; value: any; precedents: string[] }> = [
+            { hop: 1, cell: root.addr, formula: root.formula, value: root.value, precedents: root.directPrecedents },
+          ];
+          const allPrecedents = new Set<string>(root.directPrecedents);
+          let frontier = root.directPrecedents.slice(0, 12);
+          const visited = new Set<string>([root.addr.replace(/\$/g, '')]);
+
+          for (let d = 2; d <= maxDepth && frontier.length > 0; d++) {
+            const nextFrontier: string[] = [];
+            for (const ref of frontier.slice(0, 8)) {
+              const m = ref.match(/^(?:'([^']+)'|([^!]+))!(\$?[A-Z]{1,3}\$?\d+)$/i);
+              if (!m) continue;
+              const sh = m[1] || m[2];
+              const cl = m[3];
+              const normKey = `${sh}!${cl.replace(/\$/g, '').toUpperCase()}`;
+              if (visited.has(normKey)) continue;
+              visited.add(normKey);
+              const sub = await inspectDirect(sh, cl);
+              if (sub && (sub.formula || sub.directPrecedents.length > 0)) {
+                hops.push({ hop: d, cell: sub.addr, formula: sub.formula, value: sub.value, precedents: sub.directPrecedents });
+                for (const p of sub.directPrecedents) {
+                  allPrecedents.add(p);
+                  nextFrontier.push(p);
+                }
+              }
+            }
+            frontier = nextFrontier;
+          }
+
+          return {
+            ok: true,
+            sheet: root.sheet,
+            addr: root.addr,
+            value: root.value,
+            formula: root.formula,
+            precedents: Array.from(allPrecedents),
+            hops,
+            method: root.usedNative ? 'ExcelApi_1.12_getDirectPrecedents+named_range_walk' : 'formula_and_named_range_walk',
+          };
+        });
+      }
+
+      if (toolName === 'trace_dependents') {
+        const sheetName = String(args.sheet || '');
+        const addr = String(args.addr || args.address || 'A1');
+        return await Excel.run(async (context: any) => {
+          const wb = context.workbook;
+          const ws = sheetName
+            ? wb.worksheets.getItemOrNullObject(sheetName)
+            : wb.worksheets.getActiveWorksheet();
+          const sheets = wb.worksheets;
+          ws.load('name,visibility');
+          sheets.load('items/name,items/visibility');
+          if (wb.names?.load) {
+            try {
+              wb.names.load('items/name,items/formula');
+            } catch {
+              // ignore
+            }
+          }
           await context.sync();
           if (ws.isNullObject || String(ws.visibility || '').toLowerCase() === 'veryhidden') {
             return { ok: false, error: `Sheet '${sheetName}' not found or VeryHidden.` };
           }
           const cell = ws.getRange(addr);
           cell.load('address,values,formulas');
-          const supportsTrace = excelApiSupported('1.12');
-          let precObj: any = null;
-          if (supportsTrace) {
-            precObj = cell.getDirectPrecedents();
-            precObj.areas.load('items/address');
-          }
           await context.sync();
-          const formula = cell.formulas?.[0]?.[0];
-          const precedents: string[] = supportsTrace
-            ? (precObj?.areas?.items || []).map((a: any) => String(a.address || ''))
-            : Array.from(
-                new Set(
-                  String(formula || '').match(/(?:'[^']+'|[A-Za-z0-9_]+)?!\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?|\$?[A-Z]{1,3}\$?\d+/g) || []
-                )
-              );
+
+          const dependents = new Set<string>();
+          let usedNative = false;
+          if (excelApiSupported('1.12') && typeof cell.getDirectDependents === 'function') {
+            try {
+              const depObj = cell.getDirectDependents();
+              depObj.areas.load('items/address');
+              await context.sync();
+              for (const a of depObj?.areas?.items || []) {
+                if (a?.address) {
+                  dependents.add(String(a.address));
+                  usedNative = true;
+                }
+              }
+            } catch {
+              // Fall back to visible-sheet formula scan when no native dependents or cross-sheet named ref
+            }
+          }
+
+          const bareCell = (String(cell.address).split('!').pop() || addr).replace(/\$/g, '').toUpperCase();
+          const aliasNames: string[] = [];
+          for (const nm of wb.names?.items || []) {
+            const nf = String(nm?.formula || '').replace(/\$/g, '').toUpperCase();
+            if (nf.includes(`${ws.name.toUpperCase()}!${bareCell}`) || nf.includes(`'${ws.name.toUpperCase()}'!${bareCell}`)) {
+              aliasNames.push(String(nm.name).toUpperCase());
+            }
+          }
+
+          const colLetters = (idx0: number): string => {
+            let s = '';
+            let n = idx0 + 1;
+            while (n > 0) {
+              const rem = (n - 1) % 26;
+              s = String.fromCharCode(65 + rem) + s;
+              n = Math.floor((n - 1) / 26);
+            }
+            return s;
+          };
+
+          const visible = sheets.items.filter((s: any) => String(s.visibility || '').toLowerCase() === 'visible');
+          const cellRefRe = new RegExp(`(^|[^A-Z0-9_])${bareCell}([^0-9]|$)`, 'i');
+          for (const sws of visible.slice(0, 30)) {
+            if (dependents.size >= 50) break;
+            const used = sws.getUsedRangeOrNullObject(true);
+            used.load('isNullObject,rowCount,columnCount,rowIndex,columnIndex');
+            await context.sync();
+            if (used.isNullObject || used.rowCount * used.columnCount > 40000) continue;
+            used.load('formulas');
+            await context.sync();
+            const sameSheet = sws.name === ws.name;
+            for (let r = 0; r < used.rowCount && dependents.size < 50; r++) {
+              for (let c = 0; c < used.columnCount && dependents.size < 50; c++) {
+                const f = used.formulas?.[r]?.[c];
+                if (typeof f !== 'string' || !f.startsWith('=')) continue;
+                const fClean = f.replace(/\$/g, '').toUpperCase();
+                const depAddr = `'${sws.name}'!${colLetters(used.columnIndex + c)}${used.rowIndex + r + 1}`;
+                if (sameSheet && !fClean.includes('!') && cellRefRe.test(fClean)) {
+                  dependents.add(depAddr);
+                } else if (
+                  (fClean.includes(`${ws.name.toUpperCase()}!`) || fClean.includes(`'${ws.name.toUpperCase()}'!`)) &&
+                  cellRefRe.test(fClean)
+                ) {
+                  dependents.add(depAddr);
+                } else if (aliasNames.some((an) => fClean.includes(an))) {
+                  dependents.add(depAddr);
+                }
+              }
+            }
+          }
+
           return {
             ok: true,
             sheet: ws.name,
             addr: cell.address,
             value: cell.values?.[0]?.[0] ?? null,
-            formula: typeof formula === 'string' && formula.startsWith('=') ? formula : null,
-            precedents,
-            method: supportsTrace ? 'ExcelApi_1.12_getDirectPrecedents' : 'formula_reference_parse',
+            dependents: Array.from(dependents),
+            method: usedNative ? 'ExcelApi_1.12_getDirectDependents+formula_scan' : 'workbook_formula_scan',
           };
         });
+      }
+
+      if (toolName === 'read_color_grid') {
+        const sheetName = String(args.sheet || '');
+        const rangeAddr = String(args.range_address || 'A1:L40');
+        const cells = await readColorCodedGrid(sheetName, rangeAddr);
+        const filled = cells.filter((c) => Boolean(c.fillColor && !/^#?ffffff$/i.test(c.fillColor)));
+        return {
+          ok: true,
+          sheet: sheetName,
+          range_address: rangeAddr,
+          totalInspected: cells.length,
+          filledCount: filled.length,
+          cells: filled.length > 0 ? filled.slice(0, 400) : cells.slice(0, 200),
+        };
       }
     }
 
@@ -365,7 +624,8 @@ export async function executeLiveOfficeTool(
           sl.shapes.load('items/id,items/name,items/type');
           await context.sync();
           const textShapeTypes = new Set(['geometricshape', 'textbox', 'placeholder']);
-          const textShapes = (sl.shapes.items || []).filter((sh: any) =>
+          const allShapes = sl.shapes.items || [];
+          const textShapes = allShapes.filter((sh: any) =>
             textShapeTypes.has(String(sh?.type || '').toLowerCase())
           );
           for (const sh of textShapes) sh.textFrame.textRange.load('text');
@@ -374,7 +634,52 @@ export async function executeLiveOfficeTool(
             .map((sh: any) => String(sh.textFrame?.textRange?.text || '').trim())
             .filter(Boolean)
             .map((t: string) => t.slice(0, 800));
-          return { ok: true, slide: { index: idx, id: String(sl.id || ''), texts }, slideCount: total };
+
+          const tables: Array<{ name: string; rowCount: number; columnCount: number; values: string[][] }> = [];
+          const tableShapes = allShapes.filter((sh: any) => String(sh?.type || '').toLowerCase() === 'table');
+          for (const tsh of tableShapes) {
+            try {
+              if (typeof tsh.getTable === 'function') {
+                const tbl = tsh.getTable();
+                tbl.load('rowCount,columnCount,values');
+                await context.sync();
+                tables.push({
+                  name: String(tsh.name || 'Table'),
+                  rowCount: Number(tbl.rowCount || 0),
+                  columnCount: Number(tbl.columnCount || 0),
+                  values: Array.isArray(tbl.values) ? tbl.values : [],
+                });
+              } else if (tsh.table) {
+                tsh.table.load?.('rowCount,columnCount,values');
+                await context.sync();
+                tables.push({
+                  name: String(tsh.name || 'Table'),
+                  rowCount: Number(tsh.table.rowCount || 0),
+                  columnCount: Number(tsh.table.columnCount || 0),
+                  values: Array.isArray(tsh.table.values) ? tsh.table.values : [],
+                });
+              }
+            } catch {
+              // Host does not expose Table cell reader on this shape
+            }
+          }
+
+          let notes = '';
+          if (sl.notesSlide?.notesTextFrame?.textRange) {
+            try {
+              sl.notesSlide.notesTextFrame.textRange.load('text');
+              await context.sync();
+              notes = String(sl.notesSlide.notesTextFrame.textRange.text || '').trim();
+            } catch {
+              // Notes API unavailable on host
+            }
+          }
+
+          return {
+            ok: true,
+            slide: { index: idx, id: String(sl.id || ''), texts, tables, notes },
+            slideCount: total,
+          };
         });
       }
       const ctx = await readPowerPointContext();
@@ -403,7 +708,7 @@ export async function executeLiveOfficeTool(
 
           const headings = allParas
             .filter((p) => /heading/i.test(p.style))
-            .slice(0, 40)
+            .slice(0, 500)
             .map((p) => ({ index: p.index, style: p.style, text: p.text.slice(0, 160) }));
 
           if (query) {

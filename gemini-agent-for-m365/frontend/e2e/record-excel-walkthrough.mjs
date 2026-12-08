@@ -35,11 +35,11 @@ const NARRATION_BEATS = {
   beat_01_intro:
     'Welcome to the live Excel test plan walkthrough for GeminiAgent, Gemini Agent for Microsoft 365. First, we open the real CBRE institutional underwriting model in Excel. The top bar confirms zero formula errors across the workbook, and selecting cells on Assumptions Scenarios shows blue inputs versus protected dynamic formulas right in the formula bar.',
   beat_02_settings:
-    'Next, in Suite L, we open Settings to verify the cloud backend. GeminiAgent is connected live to Gemini Agent in Google Cloud project Google Cloud, running Gemini 3.8 Flash on the stateful Interactions API with Zero Data Retention active. Under Install in Microsoft 365, we can also inspect the unified JSON and XML manifests sideloaded into Desktop Excel.',
+    'Next, in Suite L, we open Settings to verify the cloud backend. GeminiAgent is connected live to Gemini Enterprise via AssistantService StreamAssist as the signed-in Google Workspace user with Zero Data Retention active. Under Install in Microsoft 365, we can also inspect the unified JSON and XML manifests sideloaded into Desktop Excel.',
   beat_03_live_start:
-    'Now let us run a live Excel turn directly against Gemini Agent in Google Cloud. We start a clean thread — notice the GeminiAgent Live badge — and launch a plus twenty-five basis point Exit Cap stress test, instructing GeminiAgent to keep every live formula intact.',
+    'Now let us run a live Excel turn directly against Gemini Enterprise in Google Cloud. We start a clean thread — notice the Gemini Enterprise badge — and launch a plus twenty-five basis point Exit Cap stress test, instructing GeminiAgent to keep every live formula intact.',
   beat_03_live_wait:
-    'While Gemini Agent reasons in Google Cloud, GeminiAgent passes the active Excel context to the Vertex AI v1beta1 Interactions endpoint with server-side stateful memory enabled, so follow-on Word and PowerPoint turns automatically inherit these underwriting figures.',
+    'While the Gemini Enterprise agent reasons, the thin Cloud Run BFF streams AssistantService StreamAssist chunks over SSE with session continuity enabled, so follow-on Word and PowerPoint turns automatically inherit these underwriting figures.',
   beat_03_live_done:
     'The live Gemini Agent response returns with zero fallback, updating Shared Deal Memory at the top, surfacing clickable cell citations, review cards, and a passing QA verification check.',
   beat_04a_step_review:
@@ -537,7 +537,7 @@ async function main() {
     await smoothClick(page, page.getByRole('button', { name: /Stress-test \+25 bps Exit Cap/i }), 400);
     await doneSpeaking();
 
-    // Explain stateful Vertex AI Interactions API while live Gemini Agent responds
+    // Explain Gemini Enterprise StreamAssist while live agent responds
     const liveResponsePromise = page.waitForFunction(
       () => {
         const bubbles = Array.from(document.querySelectorAll('.msg-bubble.assistant'));

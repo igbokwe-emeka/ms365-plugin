@@ -14,6 +14,7 @@
     "test:e2e": "npm --prefix frontend run test:e2e",
     "record:walkthrough": "cd frontend && node e2e/record-excel-walkthrough.mjs",
     "record:excel-web": "cd frontend && node e2e/record-real-excel-web-walkthrough.mjs",
+    "build:manifests": "node ./scripts/build-production-manifests.mjs",
     "typecheck": "npm --prefix frontend run typecheck"
   }
 }

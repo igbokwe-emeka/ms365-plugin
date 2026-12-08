@@ -5,6 +5,7 @@ import type { HostApp, SkillDefinition } from '../types/geminiAgent';
 interface SkillsModalProps {
   open: boolean;
   skills: SkillDefinition[];
+  canAuthorSkills?: boolean;
   onClose: () => void;
   onSelectSkill: (skill: SkillDefinition) => void;
   onCreateSkill: (skill: {
@@ -12,9 +13,11 @@ interface SkillsModalProps {
     title: string;
     category: string;
     apps: HostApp[];
+    scope?: 'org' | 'personal';
     description: string;
     instructions: string;
   }) => Promise<void>;
+  onDeleteSkill?: (skillName: string) => Promise<void>;
 }
 
 const ALL_APPS: HostApp[] = ['excel', 'powerpoint', 'word', 'outlook'];
@@ -22,9 +25,11 @@ const ALL_APPS: HostApp[] = ['excel', 'powerpoint', 'word', 'outlook'];
 export const SkillsModal: React.FC<SkillsModalProps> = ({
   open,
   skills,
+  canAuthorSkills = true,
   onClose,
   onSelectSkill,
   onCreateSkill,
+  onDeleteSkill,
 }) => {
   const ref = useRef<HTMLDialogElement>(null);
   const [tab, setTab] = useState<'browse' | 'create'>('browse');
@@ -32,6 +37,7 @@ export const SkillsModal: React.FC<SkillsModalProps> = ({
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [instructions, setInstructions] = useState('');
+  const [scope, setScope] = useState<'personal' | 'org'>('personal');
   const [apps, setApps] = useState<HostApp[]>(['excel', 'powerpoint', 'word', 'outlook']);
   const [saving, setSaving] = useState(false);
 
@@ -54,8 +60,9 @@ export const SkillsModal: React.FC<SkillsModalProps> = ({
       await onCreateSkill({
         name: name.trim() || title.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
         title: title.trim(),
-        category: 'Team Custom Skill',
+        category: scope === 'personal' ? 'Personal Workflow Skill' : 'Team Custom Skill',
         apps,
+        scope,
         description: description.trim() || `Reusable GeminiAgent workflow for ${apps.join(', ')}.`,
         instructions: instructions.trim(),
       });
@@ -106,14 +113,16 @@ export const SkillsModal: React.FC<SkillsModalProps> = ({
           >
             Installed Skills ({skills.length})
           </button>
-          <button
-            type="button"
-            className={`btn btn-sm ${tab === 'create' ? 'btn-primary' : 'btn-ghost'}`}
-            style={{ borderBottomLeftRadius: 0, borderBottomRightRadius: 0 }}
-            onClick={() => setTab('create')}
-          >
-            <Plus size={13} aria-hidden="true" /> Save Workflow as Skill
-          </button>
+          {canAuthorSkills && (
+            <button
+              type="button"
+              className={`btn btn-sm ${tab === 'create' ? 'btn-primary' : 'btn-ghost'}`}
+              style={{ borderBottomLeftRadius: 0, borderBottomRightRadius: 0 }}
+              onClick={() => setTab('create')}
+            >
+              <Plus size={13} aria-hidden="true" /> Save Workflow as Skill
+            </button>
+          )}
         </div>
 
         <div className="dialog-body">
@@ -136,17 +145,34 @@ export const SkillsModal: React.FC<SkillsModalProps> = ({
                     <code style={{ fontWeight: 700, color: 'var(--gemini-agent-blue)' }}>{sk.slash_command}</code>
                     <strong style={{ fontSize: 13 }}>{sk.title}</strong>
                     <span className="badge badge-teal">{sk.category}</span>
+                    {sk.is_custom && (
+                      <span className="badge badge-geminiAgent">
+                        {sk.scope === 'personal' ? 'Personal' : 'Org'}
+                      </span>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => {
-                      onSelectSkill(sk);
-                      onClose();
-                    }}
-                  >
-                    Use Skill
-                  </button>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    {sk.is_custom && canAuthorSkills && onDeleteSkill && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        aria-label={`Delete skill ${sk.title}`}
+                        onClick={() => onDeleteSkill(sk.name)}
+                      >
+                        Delete
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={() => {
+                        onSelectSkill(sk);
+                        onClose();
+                      }}
+                    >
+                      Use Skill
+                    </button>
+                  </div>
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{sk.description}</div>
                 <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
@@ -165,7 +191,7 @@ export const SkillsModal: React.FC<SkillsModalProps> = ({
                 <input
                   id="skill-title"
                   className="form-input"
-                  placeholder="e.g., Executive Voice Email Style Guide"
+                  placeholder="e.g., Land Value 5x5 Sensitivity Matrix"
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                   required
@@ -176,10 +202,22 @@ export const SkillsModal: React.FC<SkillsModalProps> = ({
                 <input
                   id="skill-slug"
                   className="form-input"
-                  placeholder="e.g., exec-voice-guide"
+                  placeholder="e.g., land-sensitivity-5x5"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                 />
+              </div>
+              <div className="form-field">
+                <label htmlFor="skill-scope">Skill Scope</label>
+                <select
+                  id="skill-scope"
+                  className="form-input"
+                  value={scope}
+                  onChange={(e) => setScope(e.target.value as 'personal' | 'org')}
+                >
+                  <option value="personal">Personal Skill (visible only to you — no admin rights needed)</option>
+                  <option value="org">Organization Skill (shared across firm — requires admin rights)</option>
+                </select>
               </div>
               <div className="form-field">
                 <label>Enabled Microsoft 365 Apps</label>

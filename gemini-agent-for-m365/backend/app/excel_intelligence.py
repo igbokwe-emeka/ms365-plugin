@@ -766,21 +766,24 @@ def inspect_vba_project(path: Path) -> dict[str, Any]:
                         procedures.append(m)
 
     # Also read any VBA documentation / macro spec sheet if present
-    wb = openpyxl.load_workbook(path, data_only=True)
     try:
-        for sname in wb.sheetnames:
-            if "vba" in sname.lower() or "macro" in sname.lower():
-                ws = wb[sname]
-                for row in ws.iter_rows(max_row=60, max_col=7, values_only=True):
-                    vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
-                    if vals:
-                        line = " | ".join(vals)
-                        doc_notes.append(line)
-                        for m in re.findall(r"(?:Sub|Function)\s+([A-Za-z0-9_]+)", line):
-                            if m not in procedures:
-                                procedures.append(m)
-    finally:
-        wb.close()
+        wb = openpyxl.load_workbook(path, data_only=True)
+        try:
+            for sname in wb.sheetnames:
+                if "vba" in sname.lower() or "macro" in sname.lower():
+                    ws = wb[sname]
+                    for row in ws.iter_rows(max_row=60, max_col=7, values_only=True):
+                        vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
+                        if vals:
+                            line = " | ".join(vals)
+                            doc_notes.append(line)
+                            for m in re.findall(r"(?:Sub|Function)\s+([A-Za-z0-9_]+)", line):
+                                if m not in procedures:
+                                    procedures.append(m)
+        finally:
+            wb.close()
+    except Exception:
+        pass
 
     return {
         "file_name": path.name,

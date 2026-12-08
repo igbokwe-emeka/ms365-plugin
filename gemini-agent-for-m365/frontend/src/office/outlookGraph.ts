@@ -217,6 +217,11 @@ export async function graphReadMailAttachments(messageId: string): Promise<Recor
       size,
       supportedInline,
       extractedText,
+      note: !supportedInline
+        ? `Inline extraction is not supported for '${name}' in browser Graph mode; drag and drop or Upload the file in the GeminiAgent sidebar to inspect its full contents.`
+        : size > MAX_INLINE_ATTACHMENT_BYTES
+        ? `Attachment '${name}' exceeds the 5 MB inline limit; upload it in the GeminiAgent sidebar.`
+        : '',
     });
   }
   return { ok: true, messageId, attachments };

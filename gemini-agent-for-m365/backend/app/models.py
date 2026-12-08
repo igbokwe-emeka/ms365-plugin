@@ -4,7 +4,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 HostApp = Literal["excel", "powerpoint", "word", "outlook"]
-ProviderMode = Literal["gemini_agent", "local_sandbox", "gemini_api", "vertex_ai", "gemini_enterprise"]
+ProviderMode = Literal["gemini_agent", "gemini_enterprise", "gemini_api", "local_sandbox"]
 ActionStatus = Literal["pending", "applied", "reverted", "dismissed"]
 ExecutionMode = Literal["step_by_step", "automatic"]
 SharingScope = Literal["private", "team_acl"]
@@ -120,6 +120,22 @@ class ChatRequest(BaseModel):
     time_zone: str | None = Field(default=None, max_length=64)
 
 
+class DirectChatRequest(BaseModel):
+    """Top-level ``POST /api/chat`` SSE request accepting ``{ query, session, excelContext }`` or ``ChatRequest`` fields."""
+
+    query: str = ""
+    prompt: str = ""
+    session: str = ""
+    session_id: str = ""
+    host_app: HostApp = "excel"
+    skill_name: str | None = None
+    execution_mode: ExecutionMode = "step_by_step"
+    excelContext: dict[str, Any] | None = None
+    context: OfficeContextSnapshot | None = None
+    active_connectors: list[str] = Field(default_factory=list)
+    time_zone: str | None = Field(default=None, max_length=64)
+
+
 class ChatResponse(BaseModel):
     user_message: GeminiAgentMessage
     assistant_message: GeminiAgentMessage
@@ -155,15 +171,18 @@ class SkillDefinition(BaseModel):
     description: str
     instructions: str
     is_custom: bool = False
+    scope: Literal["org", "personal"] = "org"
+    owner_user_id: str = ""
 
 
 class CreateSkillRequest(BaseModel):
-    name: str
-    title: str
-    category: str = "Team Custom Skill"
+    name: str = Field(min_length=1, max_length=80)
+    title: str = Field(min_length=1, max_length=200)
+    category: str = Field(default="Team Custom Skill", max_length=120)
     apps: list[HostApp] = Field(default_factory=lambda: ["excel", "powerpoint", "word", "outlook"])
-    description: str
-    instructions: str
+    description: str = Field(min_length=1, max_length=800)
+    instructions: str = Field(min_length=1, max_length=32000)
+    scope: Literal["org", "personal"] = "org"
 
 
 class ConnectorState(BaseModel):
@@ -178,15 +197,16 @@ class ConnectorState(BaseModel):
 
 class ProviderSettings(BaseModel):
     provider: ProviderMode = "local_sandbox"
-    model: str = "gemini-2.5-pro"
+    model: str = "gemini-3.1-pro-preview"
     gemini_api_key: str = ""
     gcp_project: str = ""
+    gcp_project_number: str = ""
     gcp_location: str = "global"
     gemini_agent_id: str = ""
     discovery_engine_id: str = ""
     discovery_location: str = "global"
     gemini_enterprise_agent_id: str = ""
-    zero_data_retention: bool = True
+    zero_data_retention: bool = False
     require_human_approval: bool = True
     execution_mode: ExecutionMode = "step_by_step"
 

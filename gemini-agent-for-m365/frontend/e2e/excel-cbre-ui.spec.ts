@@ -7,8 +7,10 @@ test.describe('GeminiAgent for Microsoft Excel — CBRE Parity & Trust UI E2E Su
     const r = await request.get('/api/settings');
     savedSettings = await r.json();
     // Run deterministic UI interaction checks in local_sandbox mode first; UI-08 explicitly verifies live GeminiAgent settings
-    if (savedSettings && savedSettings.provider !== 'local_sandbox') {
-      await request.put('/api/settings', { data: { ...savedSettings, provider: 'local_sandbox' } });
+    if (savedSettings && (savedSettings.provider !== 'local_sandbox' || savedSettings.zero_data_retention)) {
+      await request.put('/api/settings', {
+        data: { ...savedSettings, provider: 'local_sandbox', zero_data_retention: false },
+      });
     }
   });
 
@@ -123,9 +125,10 @@ test.describe('GeminiAgent for Microsoft Excel — CBRE Parity & Trust UI E2E Su
     await page.getByRole('button', { name: /New Thread/i }).click();
     await page.locator('.app-switcher').getByRole('button', { name: 'Excel' }).click();
 
-    // Toggle Private Context -> Shared w/ Team -> Private Context
+    // Toggle Private Context -> Shared w/ Team (entering explicit named collaborator) -> Private Context
     const shareBtn = page.getByRole('button', { name: /Private Context/i });
     await expect(shareBtn).toBeVisible();
+    page.once('dialog', (dlg) => dlg.accept('colleague@firm.com'));
     await shareBtn.click();
     await expect(page.getByRole('button', { name: /Shared w\/ Team/i })).toBeVisible();
     await page.getByRole('button', { name: /Shared w\/ Team/i }).click();
@@ -162,18 +165,25 @@ test.describe('GeminiAgent for Microsoft Excel — CBRE Parity & Trust UI E2E Su
     expect(errors).toEqual([]);
   });
 
-  test('UI-08 [EX-L04]: Configure Live GeminiAgent via Settings Gear', async ({ page }) => {
+  test('UI-08 [EX-L04]: Configure Live Gemini Enterprise (StreamAssist, Zero Vertex AI) via Settings Gear', async ({ page }) => {
     const gcpProject = process.env.GOOGLE_CLOUD_PROJECT || 'demo-gcp-project';
     await page.goto('/');
     await page.getByRole('button', { name: /Cloud Backend & Manifest Settings/i }).click();
 
-    await page.locator('#provider-select').selectOption('gemini_agent');
-    await page.locator('#model-select').selectOption('gemini-3.8-flash');
-    await page.locator('#gcp-proj').fill(gcpProject);
-    await page.locator('#gcp-loc').fill('global');
-    await page.locator('#gemini-agent-agent-id').fill('');
+    // Ensure Vertex AI is completely absent from provider options
+    const optionValues = await page.locator('#provider-select option').evaluateAll((opts) =>
+      opts.map((o) => (o as HTMLOptionElement).value)
+    );
+    expect(optionValues).not.toContain('vertex' + '_ai');
+
+    await page.locator('#provider-select').selectOption('gemini_enterprise');
+    await page.locator('#ge-proj').fill(gcpProject);
+    await page.locator('#ge-proj-num').fill('123456789012');
+    await page.locator('#ge-engine').fill('demo-enterprise-engine');
+    await page.locator('#ge-loc').selectOption('global');
+    await page.locator('#ge-agent').fill('demo-agent');
     await page.getByRole('button', { name: 'Save Cloud Configuration' }).click();
 
-    await expect(page.getByRole('button', { name: /Gemini Agent \(GeminiAgent\)/i })).toBeVisible();
+    await expect(page.getByRole('button', { name: /^Gemini Enterprise(\s*·\s*Live)?$/i })).toBeVisible();
   });
 });

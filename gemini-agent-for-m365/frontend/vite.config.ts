@@ -16,6 +16,8 @@ function getHttpsConfig() {
   return undefined;
 }
 
+const BACKEND_PORT = process.env.GEMINI_AGENT_BACKEND_PORT || '8787';
+
 export default defineConfig({
   plugins: [react()],
   server: {
@@ -27,11 +29,15 @@ export default defineConfig({
     },
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:8787',
+        target: `http://127.0.0.1:${BACKEND_PORT}`,
+        changeOrigin: true,
+      },
+      '/auth': {
+        target: `http://127.0.0.1:${BACKEND_PORT}`,
         changeOrigin: true,
       },
       '/ws': {
-        target: 'ws://127.0.0.1:8787',
+        target: `ws://127.0.0.1:${BACKEND_PORT}`,
         ws: true,
       },
     },

@@ -21,8 +21,8 @@ from app.db import get_assist_session, get_settings, save_settings, set_assist_s
 from app.models import OfficeContextSnapshot
 
 CLIENT_ID = "test-client.apps.googleusercontent.com"
-ENGINE = "sobi-app_123"
-PROJECT = "igbokwe-gemini"
+ENGINE = "enterprise-app_123"
+PROJECT = "test-gcp-project"
 
 
 # ---------------------------------------------------------------------------
@@ -88,7 +88,7 @@ class AssistRecorder:
         return httpx.Response(200, content=body(), headers={"content-type": "application/json"})
 
 
-def _enterprise_settings(agent: str = "sobi_agent") -> dict[str, Any]:
+def _enterprise_settings(agent: str = "enterprise_agent") -> dict[str, Any]:
     return {
         **get_settings(),
         "provider": "gemini_enterprise",
@@ -238,7 +238,7 @@ def test_stream_assist_request_shape_user_token_and_session_reuse():
 
     result, label = asyncio.run(run())
     assert result and result["content"].startswith("Exit cap is")
-    assert label == f"gemini_enterprise:{ENGINE}/sobi_agent"
+    assert label == f"gemini_enterprise:{ENGINE}/enterprise_agent"
     call = recorder.calls[0]
     assert call["url"] == (
         f"https://discoveryengine.googleapis.com/v1/projects/{PROJECT}/locations/global/collections/"
@@ -246,7 +246,7 @@ def test_stream_assist_request_shape_user_token_and_session_reuse():
     )
     assert call["headers"]["authorization"] == "Bearer user-access-xyz"
     assert call["headers"]["x-goog-user-project"] == PROJECT
-    assert call["body"]["agentsSpec"] == {"agentSpecs": [{"agentId": "sobi_agent"}]}
+    assert call["body"]["agentsSpec"] == {"agentSpecs": [{"agentId": "enterprise_agent"}]}
     assert call["body"]["session"].endswith(f"engines/{ENGINE}/sessions/-")
     assert call["body"]["userMetadata"] == {"timeZone": "America/Chicago"}
     # second turn continues the agent's session; another user gets their own
@@ -440,7 +440,7 @@ def test_chat_stream_calls_gemini_enterprise_as_signed_in_user(google_env):
     assert deltas == ["Exit cap is ", "**6.25%** at 'Assumptions_Scenarios'!E19."]  # streamed live, not re-chunked
     assert kinds.index("delta") < kinds.index("done")
     done = dict(events)["done"]["assistant_message"]
-    assert done["provider_used"] == f"gemini_enterprise:{ENGINE}/sobi_agent"
+    assert done["provider_used"] == f"gemini_enterprise:{ENGINE}/enterprise_agent"
     assert done["content"] == "Exit cap is **6.25%** at 'Assumptions_Scenarios'!E19."
     assert done["citations"][0]["ref"] == "https://drive/doc1"
 
@@ -482,3 +482,64 @@ def test_google_mode_never_falls_back_to_server_identity(google_env):
         _enterprise_settings(), session_id="s", user_id="u", prompt="p", host_app="excel",
         context=None, skill=None, docs=[], get_access_token=None))
     assert result is None and "Sign in with Google" in note
+
+
+def test_spec_auth_start_and_direct_api_chat_sse_flow(google_env):
+    """Verify /auth/start -> /auth/callback and POST /api/chat SSE ({ query, session, excelContext })."""
+    client = TestClient(main_mod.app)
+    gi.HTTP_TRANSPORT = httpx.MockTransport(_token_endpoint("analyst@firm.com"))
+    start = client.get("/auth/start", follow_redirects=False)
+    assert start.status_code == 302
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(start.headers["location"]).query))
+    assert q["redirect_uri"] == "https://localhost:3000/auth/callback"
+    cb = client.get(f"/auth/callback?code=spec-code&state={q['state']}")
+    assert cb.status_code == 200
+    payload = json.loads(cb.text.split("var result = ", 1)[1].split(";\n", 1)[0])
+    assert payload["authenticated"] is True
+    token = payload["sessionToken"]
+
+    save_settings({**_enterprise_settings(), "gcp_project_number": "555666777888"})
+    formula_reply = "Use this XLOOKUP formula:\n\n```excel\n=XLOOKUP(B4, RentRoll!A:A, RentRoll!F:F, 0)\n```"
+    recorder = AssistRecorder(
+        [
+            [
+                {
+                    "answer": {
+                        "state": "SUCCEEDED",
+                        "replies": [{"groundedContent": {"content": {"text": formula_reply}}}],
+                    },
+                    "sessionInfo": {
+                        "session": f"projects/{PROJECT}/locations/global/collections/default_collection/engines/{ENGINE}/sessions/spec-88"
+                    },
+                }
+            ]
+        ]
+    )
+    ge.HTTP_TRANSPORT = httpx.MockTransport(recorder)
+
+    res = client.post(
+        "/api/chat",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "query": "Write an XLOOKUP formula for the selected cell",
+            "session": f"projects/{PROJECT}/locations/global/collections/default_collection/engines/{ENGINE}/sessions/-",
+            "excelContext": {
+                "sheet": "Underwriting",
+                "address": "Underwriting!D10",
+                "values": [[""]],
+                "formulas": [[""]],
+            },
+            "time_zone": "America/Los_Angeles",
+        },
+    )
+    assert res.status_code == 200
+    events = _parse_sse(res.text)
+    done_msg = dict(events)["done"]["assistant_message"]
+    assert "XLOOKUP" in done_msg["content"]
+    assert len(done_msg["actions"]) == 1
+    act = done_msg["actions"][0]
+    assert act["action_type"] == "excel_write_formulas"
+    assert act["review_badge"] == "Insert into selected cells"
+    assert act["auto_applicable"] is False
+    assert act["payload"]["edits"][0]["addr"] == "D10"
+    assert recorder.calls[0]["headers"]["x-goog-user-project"] == "555666777888"

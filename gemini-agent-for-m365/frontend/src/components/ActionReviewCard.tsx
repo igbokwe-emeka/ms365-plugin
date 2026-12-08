@@ -56,6 +56,11 @@ export const ActionReviewCard: React.FC<ActionReviewCardProps> = ({
   const nothingApplyable = isExcelMultiEdit && editsList.length === 0 && blockedEdits.length > 0;
 
   const applyLabel = (() => {
+    if (
+      String(action.payload?.source || '').startsWith('gemini_enterprise_') ||
+      action.review_badge === 'Insert into selected cells'
+    )
+      return 'Insert into selected cells';
     if (action.action_type === 'excel_update_cells')
       return `Apply ${selectedIndices.length}/${editsList.length} Cell(s)`;
     if (action.action_type === 'excel_write_formulas') return 'Approve Formulas & Named Ranges';
@@ -93,6 +98,30 @@ export const ActionReviewCard: React.FC<ActionReviewCardProps> = ({
           <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{action.summary}</div>
         </div>
       </div>
+
+      {/* D13 / TC-EDIT-07: Untrusted External Content Provenance Warning */}
+      {Boolean(action.payload?.untrusted_source) && (
+        <div
+          role="alert"
+          style={{
+            padding: '7px 9px',
+            borderRadius: 7,
+            background: 'rgba(217, 119, 6, 0.12)',
+            border: '1px solid rgba(217, 119, 6, 0.45)',
+            fontSize: 11.5,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            color: 'var(--text-primary)',
+          }}
+        >
+          <ShieldAlert size={13} color="#b45309" aria-hidden="true" />
+          <span>
+            <strong>Influenced by untrusted external content</strong> (email, attachment, comment, or connector) — verify
+            every target and value before applying.
+          </span>
+        </div>
+      )}
 
       {/* CBRE Req #13 Hard-Blocked Protected Cells Callout */}
       {blockedEdits.length > 0 && (

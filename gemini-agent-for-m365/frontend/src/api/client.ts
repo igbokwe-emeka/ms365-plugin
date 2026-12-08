@@ -87,7 +87,8 @@ export async function signInWithGoogle(): Promise<GoogleSignInResult> {
 }
 
 function openSignInWindow(): Promise<GoogleSignInResult> {
-  const startUrl = `${API_BASE || window.location.origin}/api/auth/google/start`;
+  const startPath = ((import.meta as any).env?.VITE_GEMINI_AGENT_AUTH_START_PATH as string) || '/api/auth/google/start';
+  const startUrl = `${API_BASE || window.location.origin}${startPath.startsWith('/') ? startPath : `/${startPath}`}`;
   const handle = (raw: any, resolve: (r: GoogleSignInResult) => void, reject: (e: Error) => void) => {
     const msg = typeof raw === 'string' ? JSON.parse(raw) : raw;
     if (msg?.authenticated && msg.sessionToken) resolve({ sessionToken: msg.sessionToken, email: msg.email || '' });
@@ -315,6 +316,18 @@ export const geminiAgentApi = {
       body: fd,
     });
   },
+  deleteDocument: (sessionId: string, docId: string) =>
+    request<{ ok: boolean; session_id: string; deleted: string }>(
+      `/api/sessions/${sessionId}/documents/${encodeURIComponent(docId)}`,
+      { method: 'DELETE' }
+    ),
+  deleteAllDocuments: (sessionId: string) =>
+    request<{ ok: boolean; session_id: string; deleted_count: number }>(
+      `/api/sessions/${sessionId}/documents`,
+      { method: 'DELETE' }
+    ),
+  getModelMemory: (fingerprint: string) =>
+    request<Array<Record<string, any>>>(`/api/models/${encodeURIComponent(fingerprint)}/memory`),
   listSkills: (hostApp?: HostApp) =>
     request<SkillDefinition[]>(hostApp ? `/api/skills?host_app=${hostApp}` : '/api/skills'),
   createSkill: (skill: {
@@ -322,6 +335,7 @@ export const geminiAgentApi = {
     title: string;
     category: string;
     apps: HostApp[];
+    scope?: 'org' | 'personal';
     description: string;
     instructions: string;
   }) =>

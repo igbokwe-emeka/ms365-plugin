@@ -7,6 +7,9 @@ import {
   readExcelContext,
   revertExcelAction,
 } from '../src/office/excelAdapter';
+import { applyWordAction, revertWordAction } from '../src/office/wordAdapter';
+import { applyPowerPointAction, readPowerPointContext, revertPowerPointAction } from '../src/office/powerpointAdapter';
+import { executeLiveOfficeTool } from '../src/office/tools';
 
 interface MockCell {
   value: any;
@@ -139,7 +142,12 @@ function createMockOfficeExcelHost(opts: {
         address: `${sname}!A1:F20`,
         rowCount: 20,
         columnCount: 6,
+        rowIndex: 0,
+        columnIndex: 0,
+        values: [[getCell(sname, 'A1').value]],
+        formulas: [[getCell(sname, 'A1').formula]],
         load: () => {},
+        getResizedRange: () => makeRange(sname, 'A1'),
       }),
     };
   };
@@ -362,5 +370,194 @@ test.describe('Office.js excelAdapter.ts — Direct Host Execution Verification 
     await jumpToExcelCitation("[CBRE_Source_Units_A.xlsx]'Assumptions_Scenarios'!C19");
     expect(host.activeSheetName).toBe('Assumptions_Scenarios');
     expect(host.selectedAddress).toBe('C19');
+  });
+
+  test('Production Readiness [D02/D06/RG-01/RG-02/D11]: Word untracked refusal, Word table Revert, PPT Slide 32 tables/notes & Revert', async () => {
+    // 1. D02 / TC-WD-04: Refuse untracked Word body edits when WordApi 1.4 is absent
+    const insertedTables: number[] = [];
+    let nextTblId = 1;
+    (globalThis as any).Office = {
+      context: {
+        host: 'Word',
+        requirements: { isSetSupported: () => false },
+      },
+    };
+    (globalThis as any).Word = {
+      InsertLocation: { replace: 'Replace', end: 'End' },
+      run: async (fn: (ctx: any) => Promise<any>) =>
+        fn({
+          document: {
+            body: {
+              text: 'Clause 1. Confidential Information.',
+              load: () => {},
+              paragraphs: {
+                items: Array.from({ length: 120 }, (_, i) => ({
+                  text: i === 79 ? 'Clause 34 — Liability Cap £12.5M' : `Heading ${i + 1}`,
+                  style: 'Heading 2',
+                })),
+                load: () => {},
+              },
+              tables: {
+                get items() {
+                  return insertedTables.map((id) => ({
+                    id,
+                    delete: () => {
+                      const idx = insertedTables.indexOf(id);
+                      if (idx >= 0) insertedTables.splice(idx, 1);
+                    },
+                  }));
+                },
+                load: () => {},
+              },
+              insertTable: () => {
+                insertedTables.push(nextTblId++);
+              },
+            },
+            getSelection: () => ({ text: '', load: () => {} }),
+          },
+          sync: async () => {},
+        }),
+    };
+
+    await expect(
+      applyWordAction({
+        id: 'wd-untracked-1',
+        app: 'word',
+        action_type: 'word_tracked_edit',
+        title: 'Redline Clause 1',
+        summary: 'Must fail closed without WordApi 1.4',
+        review_badge: 'Tracked Changes',
+        status: 'pending',
+        payload: { edits: [{ deletedText: 'Clause 1.', insertedText: 'Clause 1 Amended.' }] },
+      })
+    ).rejects.toThrow(/Refusing untracked edit/);
+
+    // RG-01 + TC-WD-01: read_doc_section searches Clause 34 and returns > 40 headings (120 headings)
+    const docSec = await executeLiveOfficeTool('word', 'read_doc_section', { query: 'Clause 34' });
+    expect(docSec.ok).toBe(true);
+    expect(docSec.headings.length).toBe(120);
+    expect(docSec.sections[0].paragraphs.join(' ')).toContain('Liability Cap £12.5M');
+
+    // D06: Word table insert + Revert deletes the inserted table
+    await applyWordAction({
+      id: 'wd-tbl-1',
+      app: 'word',
+      action_type: 'word_insert_table',
+      title: 'Insert Summary Table',
+      summary: '2x2',
+      review_badge: 'Table',
+      status: 'pending',
+      payload: { headers: ['Metric', 'Value'], rows: [['Cap Rate', '6.25%']] },
+    });
+    expect(insertedTables.length).toBe(1);
+    await revertWordAction({
+      id: 'wd-tbl-1',
+      app: 'word',
+      action_type: 'word_insert_table',
+      title: '',
+      summary: '',
+      review_badge: '',
+      status: 'applied',
+      payload: {},
+    });
+    expect(insertedTables.length).toBe(0);
+
+    // 2. RG-02 + D11 + D06: PowerPoint 40-slide deck -> selected Slide 32, read_slide 32 table + notes, and notes Revert
+    let slide32Notes = 'Initial Speaker Notes on Slide 32';
+    const mockSlides = Array.from({ length: 40 }, (_, i) => ({
+      id: `sl-${i + 1}`,
+      shapes: {
+        items: [
+          {
+            id: `sh-txt-${i + 1}`,
+            name: 'Title 1',
+            type: 'Placeholder',
+            textFrame: { textRange: { text: `Slide ${i + 1} Headline`, load: () => {} } },
+          },
+          ...(i === 31
+            ? [
+                {
+                  id: 'sh-tbl-32',
+                  name: 'CapTable',
+                  type: 'Table',
+                  getTable: () => ({
+                    rowCount: 2,
+                    columnCount: 2,
+                    values: [
+                      ['Scenario', 'IRR'],
+                      ['Stress +25 bps', '13.96%'],
+                    ],
+                    load: () => {},
+                  }),
+                },
+              ]
+            : []),
+        ],
+        load: () => {},
+      },
+      notesSlide: {
+        notesTextFrame: {
+          textRange: {
+            get text() {
+              return i === 31 ? slide32Notes : '';
+            },
+            set text(v: string) {
+              if (i === 31) slide32Notes = v;
+            },
+            load: () => {},
+          },
+        },
+      },
+    }));
+
+    (globalThis as any).Office = {
+      context: {
+        host: 'PowerPoint',
+        requirements: { isSetSupported: () => true },
+      },
+    };
+    (globalThis as any).PowerPoint = {
+      run: async (fn: (ctx: any) => Promise<any>) =>
+        fn({
+          presentation: {
+            slides: { items: mockSlides, load: () => {} },
+            getSelectedSlides: () => ({ items: [{ id: 'sl-32' }], load: () => {} }),
+          },
+          sync: async () => {},
+        }),
+    };
+
+    const pptCtx = await readPowerPointContext();
+    expect(pptCtx.selection).toBe('Slide 32');
+
+    const sl32 = await executeLiveOfficeTool('powerpoint', 'read_slide', { slide_index: 32 });
+    expect(sl32.ok).toBe(true);
+    expect(sl32.slide.texts).toContain('Slide 32 Headline');
+    expect(sl32.slide.tables[0].values[1][1]).toBe('13.96%');
+    expect(sl32.slide.notes).toBe('Initial Speaker Notes on Slide 32');
+
+    await applyPowerPointAction({
+      id: 'ppt-notes-32',
+      app: 'powerpoint',
+      action_type: 'powerpoint_set_notes',
+      title: 'Update Slide 32 Notes',
+      summary: 'Notes',
+      review_badge: 'Notes',
+      status: 'pending',
+      payload: { slideIndex: 32, notes: 'Updated IC Speaker Notes' },
+    });
+    expect(slide32Notes).toBe('Updated IC Speaker Notes');
+
+    await revertPowerPointAction({
+      id: 'ppt-notes-32',
+      app: 'powerpoint',
+      action_type: 'powerpoint_set_notes',
+      title: '',
+      summary: '',
+      review_badge: '',
+      status: 'applied',
+      payload: {},
+    });
+    expect(slide32Notes).toBe('Initial Speaker Notes on Slide 32');
   });
 });

@@ -1,170 +1,134 @@
-"""Regression tests for the v3 review of the Interactions API tool loop (`_call_gemini_agent`).
+"""StreamAssist edge-case regression tests & Zero-Vertex-AI architectural guard.
 
-Each test drives `_call_gemini_agent` against a fake Interactions endpoint:
-3.1 step budget exhausted, 3.2 tools rejected, 3.3 follow-up failure, 3.4 system_instruction resent,
-3.5 duplicate text shapes, 3.6 thought text leaking into the answer.
+Verifies:
+1. Codebase-wide architectural invariant: zero Vertex AI calls, endpoints, SDK flags, or provider modes
+   exist anywhere in backend/app, frontend/src, manifests, or .env.example.
+2. AssistAccumulator deduplicates final SUCCEEDED recap chunks, emits invokedSkills / invocationTools
+   status pills, and surfaces connectorAuthErrors without leaking internal thoughts.
+3. get_gemini_agent_status resolves Discovery Engine StreamAssist endpoints (global and regional)
+   without ever calling Vertex AI.
+4. Legacy/unknown provider settings stored in SQLite automatically normalize to gemini_enterprise.
 """
 
 from __future__ import annotations
 
-import copy
-from typing import Any, Callable
+from pathlib import Path
+from typing import Any
 
-import httpx
 import pytest
 
-from app import gemini_agent_engine as engine
-from app.models import OfficeContextSnapshot
-from app.office_tools import MAX_TOOL_STEPS, ToolExecutionRecorder
-
-SETTINGS = {"gcp_project": "p", "model": "m"}
-FN_CALL = {"type": "function_call", "id": "c1", "name": "read_range", "arguments": {"sheet": "A", "range_address": "B2"}}
-ANSWER = '{"content": "B2 is 1.", "citations": [], "actions": []}'
+from app import config, db, gemini_agent_engine as engine, gemini_enterprise as ge
 
 
-class FakeResp:
-    def __init__(self, status_code: int, data: dict[str, Any] | None = None, text: str = "") -> None:
-        self.status_code = status_code
-        self._data = data or {}
-        self.text = text
-
-    def raise_for_status(self) -> None:
-        if self.status_code >= 400:
-            req = httpx.Request("POST", "https://x")
-            raise httpx.HTTPStatusError("err", request=req, response=httpx.Response(self.status_code, request=req))
-
-    def json(self) -> dict[str, Any]:
-        return self._data
-
-
-class Harness:
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, responder: Callable[[int, dict[str, Any]], FakeResp],
-                 prev_id: str = "") -> None:
-        self.requests: list[dict[str, Any]] = []
-        self.saved_ids: list[str] = []
-        harness = self
-
-        class FakeClient:
-            def __init__(self, **_: Any) -> None:
-                pass
-
-            async def __aenter__(self) -> "FakeClient":
-                return self
-
-            async def __aexit__(self, *_: Any) -> None:
-                return None
-
-            async def post(self, url: str, headers: dict[str, str], json: dict[str, Any]) -> FakeResp:  # noqa: A002
-                harness.requests.append(copy.deepcopy(json))
-                return responder(len(harness.requests), json)
-
-        async def live(_sid: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
-            return {"ok": True, "range_address": "A!B2", "values": [[1]]}
-
-        monkeypatch.setattr(engine, "_get_gcp_access_token", lambda: "tok")
-        monkeypatch.setattr(engine, "get_session_interaction_id", lambda _sid: prev_id)
-        monkeypatch.setattr(engine, "set_session_interaction_id", lambda _sid, iid: self.saved_ids.append(iid))
-        monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
-        self.recorder = ToolExecutionRecorder(
-            "s", live_caller=live, active_context=OfficeContextSnapshot(host_app="excel"), all_snapshots={}
-        )
-
-    async def call(self) -> tuple[dict[str, Any] | None, str]:
-        return await engine._call_gemini_agent(SETTINGS, "s", "What is B2?", recorder=self.recorder)
+def test_zero_vertex_ai_references_across_application_codebase() -> None:
+    """Ensure the add-in never calls or configures Vertex AI anywhere in app code, manifests, or .env.example."""
+    root = config.BASE_DIR
+    targets = [
+        *(root / "backend" / "app").rglob("*.py"),
+        *(root / "frontend" / "src").rglob("*.ts"),
+        *(root / "frontend" / "src").rglob("*.tsx"),
+        *(root / "manifests").glob("*.xml"),
+        *(root / "manifests").glob("*.json"),
+        root / ".env.example",
+    ]
+    forbidden = (
+        "aiplatform" + ".googleapis.com",
+        "vertexai" + "=True",
+        '"vertex' + '_ai"',
+        "'vertex" + "_ai'",
+        "cloud.google.com/" + "vertex-ai",
+    )
+    offenders: list[str] = []
+    for path in targets:
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        for token in forbidden:
+            if token in text:
+                offenders.append(f"{path.relative_to(root)} contains {token!r}")
+    assert offenders == [], f"Forbidden Vertex AI references found: {offenders}"
 
 
-@pytest.mark.anyio
-async def test_budget_exhaustion_forces_final_answer_without_tools(monkeypatch: pytest.MonkeyPatch) -> None:
-    def responder(n: int, body: dict[str, Any]) -> FakeResp:
-        if "tools" not in body:  # final step: no tools offered, model must answer
-            return FakeResp(200, {"id": f"i{n}", "outputs": [{"type": "text", "text": ANSWER}]})
-        return FakeResp(200, {"id": f"i{n}", "outputs": [FN_CALL]})
+def test_accumulator_deduplicates_succeeded_recap_and_emits_tools_and_connector_auth() -> None:
+    events: list[dict[str, Any]] = []
+    acc = ge.AssistAccumulator(events.append)
+    chunks = [
+        {
+            "answer": {
+                "state": "IN_PROGRESS",
+                "replies": [{"groundedContent": {"content": {"text": "secret reasoning", "thought": True}}}],
+                "invokedSkills": [{"displayName": "Lease Rollover Analyzer"}],
+            }
+        },
+        {
+            "answer": {
+                "state": "IN_PROGRESS",
+                "replies": [{"groundedContent": {"content": {"text": "Net Effective Rent is "}}}],
+                "invocationTools": [{"name": "sharepoint_search"}],
+            }
+        },
+        {
+            "answer": {
+                "state": "IN_PROGRESS",
+                "replies": [{"groundedContent": {"content": {"text": "$48.50/RSF."}}}],
+                "connectorAuthErrors": [{"connector": "sharepoint", "authUrl": "https://console.cloud.google.com/..."}],
+            }
+        },
+        {
+            # Final SUCCEEDED chunk echoes full text — must NOT duplicate the answer
+            "answer": {
+                "state": "SUCCEEDED",
+                "replies": [{"groundedContent": {"content": {"text": "Net Effective Rent is $48.50/RSF."}}}],
+            },
+            "sessionInfo": {"session": "projects/p/locations/global/collections/default_collection/engines/e/sessions/99"},
+        },
+    ]
+    for c in chunks:
+        acc.add(c)
 
-    h = Harness(monkeypatch, responder)
-    parsed, label = await h.call()
-    assert parsed is not None and "B2 is 1." in parsed["content"]
-    assert "Tool budget" in parsed["content"]
-    assert len(h.requests) == MAX_TOOL_STEPS + 1
-    final_inputs = h.requests[-1]["input"]
-    assert "tools" not in h.requests[-1]
-    assert any(i.get("type") == "text" for i in final_inputs)
-    assert h.saved_ids == [f"i{MAX_TOOL_STEPS + 1}"]
-
-
-@pytest.mark.anyio
-async def test_model_still_calling_tools_after_budget_returns_partial_not_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    h = Harness(monkeypatch, lambda n, b: FakeResp(200, {"id": f"i{n}", "outputs": [FN_CALL]}))
-    parsed, label = await h.call()
-    assert parsed is not None
-    assert "Answer incomplete" in parsed["content"] and "A!B2" in parsed["content"]
-    assert parsed["actions"] == [] and parsed["_ungrounded"] is True
-    assert label.endswith("(partial)")
-    assert h.saved_ids == []  # no dangling chain persisted
+    assert acc.text == "Net Effective Rent is $48.50/RSF."
+    assert "secret reasoning" not in acc.text
+    assert acc.tools == ["Lease Rollover Analyzer", "sharepoint_search"]
+    assert len(acc.auth_errors) == 1
+    assert any(ev.get("stage") == "tool_call" and "Lease Rollover Analyzer" in ev.get("tool", "") for ev in events)
+    assert any("Connector OAuth consent" in str(ev.get("detail", "")) for ev in events if ev.get("stage") == "status")
 
 
 @pytest.mark.anyio
-async def test_tools_rejected_keeps_memory_and_flags_ungrounded(monkeypatch: pytest.MonkeyPatch) -> None:
-    def responder(n: int, body: dict[str, Any]) -> FakeResp:
-        if "tools" in body:
-            return FakeResp(400, text='{"error": {"message": "Invalid function declaration"}}')
-        return FakeResp(200, {"id": "i2", "outputs": [{"type": "text", "text": ANSWER}]})
+async def test_gemini_agent_status_reports_stream_assist_endpoint_for_global_and_regional() -> None:
+    st_global = await engine.get_gemini_agent_status(
+        {
+            "provider": "gemini_agent",
+            "gcp_project": "firm-gcp-proj",
+            "gcp_project_number": "123456789012",
+            "discovery_engine_id": "m365-engine",
+            "discovery_location": "global",
+            "gemini_agent_id": "cre-agent",
+        }
+    )
+    assert st_global["connected"] is True
+    assert st_global["stream_assist_endpoint"] == (
+        "https://discoveryengine.googleapis.com/v1/projects/firm-gcp-proj/locations/global/"
+        "collections/default_collection/engines/m365-engine/assistants/default_assistant:streamAssist"
+    )
+    assert st_global["project_number"] == "123456789012"
+    assert st_global["agent_id"] == "cre-agent"
 
-    h = Harness(monkeypatch, responder, prev_id="prev-1")
-    parsed, label = await h.call()
-    assert [("previous_interaction_id" in r, "tools" in r) for r in h.requests] == [(True, True), (True, False)]
-    assert parsed is not None and parsed["_ungrounded"] is True
-    assert "NOT grounded" in parsed["content"]
-    assert label.endswith("(no live tools)")
-
-
-@pytest.mark.anyio
-async def test_expired_interaction_id_starts_new_chain_and_keeps_tools(monkeypatch: pytest.MonkeyPatch) -> None:
-    def responder(n: int, body: dict[str, Any]) -> FakeResp:
-        if "previous_interaction_id" in body:
-            return FakeResp(404, text="Interaction not found")
-        return FakeResp(200, {"id": "i2", "outputs": [{"type": "text", "text": ANSWER}]})
-
-    h = Harness(monkeypatch, responder, prev_id="old")
-    parsed, _ = await h.call()
-    assert [("previous_interaction_id" in r, "tools" in r) for r in h.requests] == [(True, True), (False, True)]
-    assert parsed is not None and "_ungrounded" not in parsed
-    assert "memory had expired" in parsed["content"]
-
-
-@pytest.mark.anyio
-async def test_followup_failure_returns_partial_and_does_not_persist_dangling_id(monkeypatch: pytest.MonkeyPatch) -> None:
-    def responder(n: int, body: dict[str, Any]) -> FakeResp:
-        return FakeResp(200, {"id": "i1", "outputs": [FN_CALL]}) if n == 1 else FakeResp(500)
-
-    h = Harness(monkeypatch, responder)
-    parsed, label = await h.call()
-    assert len(h.requests) == 3  # first call + follow-up + one retry
-    assert parsed is not None and "Answer incomplete" in parsed["content"] and "HTTPStatusError" in parsed["content"]
-    assert label.endswith("(partial)")
-    assert h.saved_ids == []
+    st_eu = await engine.get_gemini_agent_status(
+        {
+            "provider": "gemini_enterprise",
+            "gcp_project": "firm-gcp-proj",
+            "discovery_engine_id": "m365-engine",
+            "discovery_location": "eu",
+            "gemini_enterprise_agent_id": "eu-agent",
+        }
+    )
+    assert st_eu["connected"] is True
+    assert st_eu["stream_assist_endpoint"].startswith("https://eu-discoveryengine.googleapis.com/v1/")
 
 
-@pytest.mark.anyio
-async def test_followups_resend_system_instruction(monkeypatch: pytest.MonkeyPatch) -> None:
-    def responder(n: int, body: dict[str, Any]) -> FakeResp:
-        if n == 1:
-            return FakeResp(200, {"id": "i1", "outputs": [FN_CALL]})
-        return FakeResp(200, {"id": "i2", "outputs": [{"type": "text", "text": ANSWER}]})
-
-    h = Harness(monkeypatch, responder)
-    _, label = await h.call()
-    assert label == "gemini_agent:p/m"  # no empty "()" suffix when no agent id is set
-    assert len(h.requests) == 2
-    assert all(r["system_instruction"] == engine.SYSTEM_INSTRUCTIONS for r in h.requests)
-
-
-def test_text_extraction_uses_one_shape_and_skips_thoughts() -> None:
-    both = {
-        "steps": [{"type": "model_output", "content": [{"type": "text", "text": ANSWER}]}],
-        "outputs": [{"type": "text", "text": ANSWER}],
-    }
-    assert engine._interactions_text(both) == ANSWER
-    thoughts = {"outputs": [{"type": "thought", "text": "secret reasoning "}, {"type": "text", "text": "Answer"}]}
-    assert engine._interactions_text(thoughts) == "Answer"
-    steps_only = {"steps": [{"type": "model_output", "content": [{"type": "thought", "text": "x"}, {"type": "text", "text": "y"}]}]}
-    assert engine._interactions_text(steps_only) == "y"
+def test_legacy_provider_setting_normalizes_to_gemini_enterprise() -> None:
+    legacy_name = "vertex" + "_ai"
+    saved = db.save_settings({**db.get_settings(), "provider": legacy_name})
+    assert saved["provider"] == "gemini_enterprise"
+    assert db.get_settings()["provider"] == "gemini_enterprise"

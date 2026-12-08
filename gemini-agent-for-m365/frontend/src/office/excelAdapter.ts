@@ -9,11 +9,30 @@ interface CellBackup {
   formula: any;
   value: any;
   fillColor: string | null;
-  /** Structural undo: 'deleted_rows' re-inserts `addr` rows and restores `formulas`/`numberFormats` at `dataAddr`; 'renamed_sheet' renames `sheet` back to `value`. */
-  kind?: 'cell' | 'deleted_rows' | 'renamed_sheet';
+  /** Structural & object undo kinds alongside cell-level snapshots. */
+  kind?:
+    | 'cell'
+    | 'deleted_rows'
+    | 'inserted_rows'
+    | 'renamed_sheet'
+    | 'added_sheet'
+    | 'reordered_sheet'
+    | 'added_chart'
+    | 'added_pivot'
+    | 'formatted_range'
+    | 'added_name';
   dataAddr?: string;
   formulas?: any[][];
   numberFormats?: any[][];
+  formatRestore?: {
+    numberFormat?: any[][];
+    bold?: boolean | null;
+    italic?: boolean | null;
+    fontColor?: string | null;
+    fillColor?: string | null;
+  };
+  prevPosition?: number;
+  createdSheet?: boolean;
 }
 
 /** Row deletes larger than this are refused: their snapshot would not fit the undo store. */
@@ -158,32 +177,40 @@ export async function readExcelContext(): Promise<OfficeContextSnapshot> {
     sheets.load('items/name,items/visibility');
     activeSheet.load('name');
     activeSheet.protection.load('protected');
-    selectedRange.load('address,rowCount,columnCount,values,formulas,numberFormat,format/fill/color,format/protection/locked');
+    selectedRange.load('address,rowCount,columnCount,format/fill/color,format/protection/locked');
     const usedRange = activeSheet.getUsedRangeOrNullObject();
     usedRange.load('address,rowCount,columnCount');
     await context.sync();
 
-    let usedPreviewValues: any[][] = [];
-    let usedPreviewFormulas: any[][] = [];
-    let usedPreviewAddress: string | null = null;
+    const selR = Math.min(Math.max(1, selectedRange.rowCount || 1), MAX_SELECTION_ROWS);
+    const selC = Math.min(Math.max(1, selectedRange.columnCount || 1), MAX_SELECTION_COLS);
+    const selBoundedRng =
+      typeof selectedRange.getResizedRange === 'function' &&
+      (selR < (selectedRange.rowCount || 1) || selC < (selectedRange.columnCount || 1))
+        ? selectedRange.getResizedRange(selR - selectedRange.rowCount, selC - selectedRange.columnCount)
+        : selectedRange;
+    selBoundedRng.load('values,formulas,numberFormat');
+
+    let previewRng: any = null;
     if (!usedRange.isNullObject && usedRange.rowCount > 0 && usedRange.columnCount > 0) {
       const previewR = Math.min(usedRange.rowCount, MAX_PREVIEW_ROWS);
       const previewC = Math.min(usedRange.columnCount, MAX_PREVIEW_COLS);
-      const previewRng = usedRange.getResizedRange(previewR - usedRange.rowCount, previewC - usedRange.columnCount);
+      previewRng = usedRange.getResizedRange(previewR - usedRange.rowCount, previewC - usedRange.columnCount);
       previewRng.load('address,values,formulas');
-      await context.sync();
-      usedPreviewAddress = previewRng.address;
-      usedPreviewValues = sliceGrid(previewRng.values, MAX_PREVIEW_ROWS, MAX_PREVIEW_COLS);
-      usedPreviewFormulas = sliceGrid(previewRng.formulas, MAX_PREVIEW_ROWS, MAX_PREVIEW_COLS);
     }
+    await context.sync();
+
+    const usedPreviewAddress: string | null = previewRng ? previewRng.address : null;
+    const usedPreviewValues: any[][] = previewRng ? sliceGrid(previewRng.values, MAX_PREVIEW_ROWS, MAX_PREVIEW_COLS) : [];
+    const usedPreviewFormulas: any[][] = previewRng ? sliceGrid(previewRng.formulas, MAX_PREVIEW_ROWS, MAX_PREVIEW_COLS) : [];
 
     const sheetNames = sheets.items.map((s: any) => s.name);
     const veryHiddenSheets = sheets.items
       .filter((s: any) => String(s.visibility || '').toLowerCase() === 'veryhidden')
       .map((s: any) => s.name);
     const selAddr = selectedRange.address;
-    const selVal = selectedRange.values?.[0]?.[0] ?? '';
-    const selFormula = selectedRange.formulas?.[0]?.[0] ?? '';
+    const selVal = selBoundedRng.values?.[0]?.[0] ?? '';
+    const selFormula = selBoundedRng.formulas?.[0]?.[0] ?? '';
     const selFill = selectedRange.format?.fill?.color || null;
     const selLocked = Boolean(selectedRange.format?.protection?.locked ?? true);
 
@@ -213,9 +240,9 @@ export async function readExcelContext(): Promise<OfficeContextSnapshot> {
           address: selAddr,
           rowCount: selectedRange.rowCount,
           columnCount: selectedRange.columnCount,
-          values: sliceGrid(selectedRange.values, MAX_SELECTION_ROWS, MAX_SELECTION_COLS),
-          formulas: sliceGrid(selectedRange.formulas, MAX_SELECTION_ROWS, MAX_SELECTION_COLS),
-          numberFormat: sliceGrid(selectedRange.numberFormat, MAX_SELECTION_ROWS, MAX_SELECTION_COLS),
+          values: sliceGrid(selBoundedRng.values, MAX_SELECTION_ROWS, MAX_SELECTION_COLS),
+          formulas: sliceGrid(selBoundedRng.formulas, MAX_SELECTION_ROWS, MAX_SELECTION_COLS),
+          numberFormat: sliceGrid(selBoundedRng.numberFormat, MAX_SELECTION_ROWS, MAX_SELECTION_COLS),
         },
         usedRange: usedRange.isNullObject
           ? null
@@ -299,23 +326,64 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
       const allowFormulaAuthoring =
         action.action_type === 'excel_write_formulas' || Boolean(action.payload?.allowFormulaWrite);
 
-      // Optional Named Range creation for VBA-to-Formula modernisation
+      const backups: CellBackup[] = [];
+
+      // Optional Named Range creation for VBA-to-Formula modernisation (D04: Range resolution + inner sync try/catch)
       if (allowFormulaAuthoring && Array.isArray(action.payload?.namedRanges)) {
         wb.protection.load('protected');
         await context.sync();
         if (!wb.protection?.protected) {
           for (const nr of action.payload.namedRanges) {
-            const rawRef = nr?.ref || nr?.refersTo;
-            if (nr?.name && rawRef) {
-              const cleanRef = String(rawRef).startsWith('=') ? String(rawRef) : `=${rawRef}`;
+            const rawRef = String(nr?.ref || nr?.refersTo || '').trim();
+            if (!nr?.name || !rawRef) continue;
+            const cleanRef = rawRef.startsWith('=') ? rawRef : `=${rawRef}`;
+            const noEq = rawRef.replace(/^=/, '').trim();
+            const refMatch = noEq.match(/^(?:'([^']+)'|([^!]+))!(.+)$/);
+            if (typeof wb.names?.getItemOrNullObject === 'function') {
+              try {
+                const existing = wb.names.getItemOrNullObject(nr.name);
+                existing.load('isNullObject');
+                await context.sync();
+                if (!existing.isNullObject) continue;
+              } catch {
+                // proceed to add
+              }
+              let addedRange = false;
+              if (refMatch) {
+                const refSheet = refMatch[1] || refMatch[2] || '';
+                const refCell = refMatch[3] || '';
+                try {
+                  const nws = wb.worksheets.getItemOrNullObject(refSheet);
+                  await context.sync();
+                  if (!nws.isNullObject) {
+                    wb.names.add(nr.name, nws.getRange(refCell));
+                    await context.sync();
+                    addedRange = true;
+                    backups.push({ kind: 'added_name', sheet: '', addr: String(nr.name), formula: null, value: null, fillColor: null });
+                  }
+                } catch {
+                  // fall back to string reference below
+                }
+              }
+              if (!addedRange) {
+                try {
+                  wb.names.add(nr.name, cleanRef);
+                  await context.sync();
+                  backups.push({ kind: 'added_name', sheet: '', addr: String(nr.name), formula: null, value: null, fillColor: null });
+                } catch {
+                  // Named range may already exist or reference syntax unsupported on host
+                }
+              }
+            } else {
               try {
                 wb.names.add(nr.name, cleanRef);
+                await context.sync();
+                backups.push({ kind: 'added_name', sheet: '', addr: String(nr.name), formula: null, value: null, fillColor: null });
               } catch {
                 // Named range may already exist
               }
             }
           }
-          await context.sync();
         }
       }
 
@@ -330,7 +398,6 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
         await context.sync();
       }
 
-      const backups: CellBackup[] = [];
       let written = 0;
       let blockedLocked = 0;
       let blockedValidation = 0;
@@ -373,11 +440,23 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
             const loaded = chunk.map((edit) => {
               const rng = ws.getRange(edit.addr);
               rng.load('values,formulas,format/fill/color,format/protection/locked');
-              if (checkValidation) rng.dataValidation.load('type,rule');
               return { edit, rng };
             });
             if (loaded.length === 0) continue;
             await context.sync();
+
+            let dvAvailable = false;
+            if (checkValidation) {
+              try {
+                for (const { rng } of loaded) {
+                  if (rng.dataValidation?.load) rng.dataValidation.load('type,rule');
+                }
+                await context.sync();
+                dvAvailable = true;
+              } catch {
+                dvAvailable = false;
+              }
+            }
 
             for (const { edit, rng } of loaded) {
               const cellLocked = Boolean(rng.format?.protection?.locked ?? true);
@@ -387,7 +466,7 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
               }
               const isValueWrite = !(edit.formula && String(edit.formula).startsWith('='));
               if (
-                checkValidation &&
+                dvAvailable &&
                 isValueWrite &&
                 violatesInlineListValidation(rng.dataValidation, parseExcelInputValue(edit.rawValue, edit.newValue))
               ) {
@@ -400,6 +479,7 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
               const canWriteFormula = allowFormulaAuthoring || Boolean(edit.allowFormulaWrite);
 
               backups.push({
+                kind: 'cell',
                 sheet: edit.sheet,
                 addr: edit.addr,
                 formula: existingFormula,
@@ -487,7 +567,11 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
       const chart = ws.charts.add(chartType, rng, 'Auto');
       chart.title.text = title;
       chart.setPosition(String(action.payload?.topLeftCell || 'H2'), String(action.payload?.bottomRightCell || 'O18'));
+      if (typeof chart.load === 'function') chart.load('name');
       await context.sync();
+      persistBackupToDocumentSettings(action.id, [
+        { kind: 'added_chart', sheet: String(ws.name), addr: String(chart.name || title), formula: null, value: null, fillColor: null },
+      ]);
       return `Inserted native ${chartType} chart "${title}" bound to '${ws.name}'!${sourceRange}.`;
     }
 
@@ -505,9 +589,11 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
       dstWs.load('name');
       await context.sync();
       if (srcWs.isNullObject) throw new Error(`Source sheet '${sourceSheet}' not found.`);
+      let createdDestSheet = false;
       if (dstWs.isNullObject) {
         if (wb.protection?.protected) throw new Error('Workbook structure is protected; cannot add pivot sheet.');
         dstWs = wb.worksheets.add(destSheetName);
+        createdDestSheet = true;
       }
       const pt = wb.pivotTables.add(name, srcWs.getRange(sourceRange), dstWs.getRange(destCell));
       for (const rField of (action.payload?.rowFields || []) as string[]) {
@@ -520,6 +606,17 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
         pt.dataHierarchies.add(pt.hierarchies.getItem(dField));
       }
       await context.sync();
+      persistBackupToDocumentSettings(action.id, [
+        {
+          kind: 'added_pivot',
+          sheet: destSheetName,
+          addr: name,
+          formula: null,
+          value: null,
+          fillColor: null,
+          createdSheet: createdDestSheet,
+        },
+      ]);
       return `Created native PivotTable "${name}" on '${destSheetName}'!${destCell}.`;
     }
 
@@ -534,20 +631,35 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
         fillColor?: string;
       }>;
       let styled = 0;
+      const fmtBackups: CellBackup[] = [];
       for (const fmt of formats) {
         const ws = wb.worksheets.getItemOrNullObject(fmt.sheet);
         ws.protection.load('protected');
         await context.sync();
         if (ws.isNullObject || ws.protection?.protected) continue;
         const rng = ws.getRange(fmt.range);
+        rng.load('rowCount,columnCount,numberFormat,format/font/bold,format/font/italic,format/font/color,format/fill/color');
+        await context.sync();
+        if (rng.rowCount * rng.columnCount > 200000) {
+          throw new Error(`Range ${fmt.range} is too large for a formatting change; target the populated cells instead.`);
+        }
+        fmtBackups.push({
+          kind: 'formatted_range',
+          sheet: fmt.sheet,
+          addr: fmt.range,
+          formula: null,
+          value: null,
+          fillColor: null,
+          formatRestore: {
+            numberFormat: fmt.numberFormat ? rng.numberFormat : undefined,
+            bold: typeof fmt.bold === 'boolean' ? Boolean(rng.format?.font?.bold ?? false) : undefined,
+            italic: typeof fmt.italic === 'boolean' ? Boolean(rng.format?.font?.italic ?? false) : undefined,
+            fontColor: fmt.fontColor ? String(rng.format?.font?.color || '#000000') : undefined,
+            fillColor: fmt.fillColor ? (rng.format?.fill?.color || null) : undefined,
+          },
+        });
         if (fmt.numberFormat) {
-          // numberFormat needs a matrix matching the range's shape; a 1x1 array throws on multi-cell ranges.
-          rng.load('rowCount,columnCount');
-          await context.sync();
           const nf = fmt.numberFormat;
-          if (rng.rowCount * rng.columnCount > 200000) {
-            throw new Error(`Range ${fmt.range} is too large for a number-format change; target the populated cells instead.`);
-          }
           rng.numberFormat = Array.from({ length: rng.rowCount }, () => Array(rng.columnCount).fill(nf));
         }
         if (typeof fmt.bold === 'boolean') rng.format.font.bold = fmt.bold;
@@ -557,6 +669,7 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
         styled += 1;
       }
       await context.sync();
+      if (fmtBackups.length > 0) persistBackupToDocumentSettings(action.id, fmtBackups);
       return `Applied formatting to ${styled} range(s) without modifying values or formulas.`;
     }
 
@@ -571,6 +684,9 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
         const name = String(action.payload?.name || 'New_Sheet');
         wb.worksheets.add(name);
         await context.sync();
+        persistBackupToDocumentSettings(action.id, [
+          { kind: 'added_sheet', sheet: name, addr: '', formula: null, value: null, fillColor: null },
+        ]);
         return `Added worksheet '${name}'.`;
       }
       if (op === 'rename') {
@@ -585,6 +701,20 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
         ]);
         return `Renamed worksheet '${oldName}' to '${ws.name}'. Undo restores the old name.`;
       }
+      if (op === 'reorder' || op === 'move') {
+        const ws = wb.worksheets.getItemOrNullObject(String(action.payload?.sheet || ''));
+        ws.load('name,position');
+        await context.sync();
+        if (ws.isNullObject) throw new Error(`Sheet '${action.payload?.sheet}' not found.`);
+        const prevPos = Number(ws.position ?? 0);
+        const nextPos = Math.max(0, Number(action.payload?.position ?? action.payload?.toIndex ?? 0));
+        ws.position = nextPos;
+        await context.sync();
+        persistBackupToDocumentSettings(action.id, [
+          { kind: 'reordered_sheet', sheet: String(ws.name), addr: '', formula: null, value: null, fillColor: null, prevPosition: prevPos },
+        ]);
+        return `Moved worksheet '${ws.name}' to position ${nextPos}.`;
+      }
       if (op === 'insert_rows' || op === 'delete_rows') {
         const ws = wb.worksheets.getItemOrNullObject(String(action.payload?.sheet || ''));
         ws.protection.load('protected');
@@ -596,6 +726,9 @@ export async function applyExcelAction(action: ProposedAction, selectedEditIndic
         if (op === 'insert_rows') {
           rng.insert(Excel.InsertShiftDirection.down);
           await context.sync();
+          persistBackupToDocumentSettings(action.id, [
+            { kind: 'inserted_rows', sheet: sheetName, addr: rowsAddr, formula: null, value: null, fillColor: null },
+          ]);
           return `Inserted rows ${rowsAddr} on '${sheetName}'.`;
         }
         // Snapshot the populated part of the rows (formulas + number formats) before deleting, so Undo can re-insert them.
@@ -666,32 +799,117 @@ export async function revertExcelAction(action: ProposedAction): Promise<string>
   }
   return Excel.run(async (context: any) => {
     const wb = context.workbook;
-    const structural = backups.filter((b) => b.kind === 'deleted_rows' || b.kind === 'renamed_sheet');
-    if (structural.length > 0) {
-      for (const b of structural) {
-        const ws = wb.worksheets.getItemOrNullObject(b.sheet);
-        await context.sync();
-        if (ws.isNullObject) throw new Error(`Cannot undo: sheet '${b.sheet}' no longer exists.`);
-        if (b.kind === 'renamed_sheet') {
-          ws.name = String(b.value);
-        } else {
-          ws.getRange(b.addr).insert(Excel.InsertShiftDirection.down);
-          if (b.dataAddr && b.formulas) {
-            const target = ws.getRange(b.dataAddr);
-            target.formulas = b.formulas;
-            if (b.numberFormats) target.numberFormat = b.numberFormats;
+    const structural = backups.filter((b) => b.kind && b.kind !== 'cell');
+    const cellBackups = backups.filter((b) => !b.kind || b.kind === 'cell');
+    const notes: string[] = [];
+
+    for (const b of structural) {
+      if (b.kind === 'added_name') {
+        try {
+          const nm = wb.names?.getItemOrNullObject?.(b.addr);
+          if (nm) {
+            nm.load('isNullObject');
+            await context.sync();
+            if (!nm.isNullObject && typeof nm.delete === 'function') {
+              nm.delete();
+              await context.sync();
+              notes.push(`Removed named range '${b.addr}'.`);
+            }
           }
+        } catch {
+          // ignore if host lacks NamedItem.delete
+        }
+        continue;
+      }
+
+      const ws = wb.worksheets.getItemOrNullObject(b.sheet);
+      await context.sync();
+      if (ws.isNullObject) {
+        if (b.kind === 'added_pivot') {
+          const pt = wb.pivotTables?.getItemOrNullObject?.(b.addr);
+          if (pt) {
+            await context.sync();
+            if (!pt.isNullObject) {
+              pt.delete();
+              await context.sync();
+              notes.push(`Removed PivotTable '${b.addr}'.`);
+            }
+          }
+          continue;
+        }
+        throw new Error(`Cannot undo: sheet '${b.sheet}' no longer exists.`);
+      }
+
+      if (b.kind === 'renamed_sheet') {
+        ws.name = String(b.value);
+        await context.sync();
+        notes.push(`Renamed sheet back to '${b.value}'.`);
+      } else if (b.kind === 'added_sheet') {
+        ws.delete();
+        await context.sync();
+        notes.push(`Removed added sheet '${b.sheet}'.`);
+      } else if (b.kind === 'reordered_sheet') {
+        ws.position = Number(b.prevPosition ?? 0);
+        await context.sync();
+        notes.push(`Restored '${b.sheet}' to position ${b.prevPosition ?? 0}.`);
+      } else if (b.kind === 'inserted_rows') {
+        ws.getRange(b.addr).delete(Excel.DeleteShiftDirection?.up || 'Up');
+        await context.sync();
+        notes.push(`Deleted inserted rows ${b.addr} on '${b.sheet}'.`);
+      } else if (b.kind === 'deleted_rows') {
+        ws.getRange(b.addr).insert(Excel.InsertShiftDirection.down);
+        if (b.dataAddr && b.formulas) {
+          const target = ws.getRange(b.dataAddr);
+          target.formulas = b.formulas;
+          if (b.numberFormats) target.numberFormat = b.numberFormats;
         }
         await context.sync();
+        notes.push(`Re-inserted rows ${b.addr} with their formulas and number formats.`);
+      } else if (b.kind === 'added_chart') {
+        const ch = ws.charts.getItemOrNullObject(b.addr);
+        await context.sync();
+        if (!ch.isNullObject) {
+          ch.delete();
+          await context.sync();
+          notes.push(`Removed chart '${b.addr}' from '${b.sheet}'.`);
+        }
+      } else if (b.kind === 'added_pivot') {
+        if (b.createdSheet) {
+          ws.delete();
+          await context.sync();
+          notes.push(`Removed PivotTable '${b.addr}' and destination sheet '${b.sheet}'.`);
+        } else {
+          const pt = wb.pivotTables.getItemOrNullObject(b.addr);
+          await context.sync();
+          if (!pt.isNullObject) {
+            pt.delete();
+            await context.sync();
+          }
+          notes.push(`Removed PivotTable '${b.addr}'.`);
+        }
+      } else if (b.kind === 'formatted_range' && b.formatRestore) {
+        const rng = ws.getRange(b.addr);
+        const fr = b.formatRestore;
+        if (fr.numberFormat) rng.numberFormat = fr.numberFormat;
+        if (typeof fr.bold === 'boolean') rng.format.font.bold = fr.bold;
+        if (typeof fr.italic === 'boolean') rng.format.font.italic = fr.italic;
+        if (typeof fr.fontColor === 'string') rng.format.font.color = fr.fontColor;
+        if (fr.fillColor !== undefined) {
+          if (fr.fillColor && !/^#?ffffff$/i.test(fr.fillColor)) rng.format.fill.color = fr.fillColor;
+          else rng.format.fill.clear();
+        }
+        await context.sync();
+        notes.push(`Restored formatting on '${b.sheet}'!${b.addr}.`);
       }
+    }
+
+    if (cellBackups.length === 0) {
       deleteBackupFromDocumentSettings(action.id);
-      return structural[0].kind === 'renamed_sheet'
-        ? `Renamed sheet back to '${structural[0].value}'.`
-        : `Re-inserted rows ${structural[0].addr} with their formulas and number formats.`;
+      return notes.join(' ') || 'Reverted Excel action.';
     }
 
     const bySheet = new Map<string, CellBackup[]>();
-    for (const b of backups) {
+    for (const b of cellBackups) {
       const list = bySheet.get(b.sheet) || [];
       list.push(b);
       bySheet.set(b.sheet, list);
@@ -722,7 +940,7 @@ export async function revertExcelAction(action: ProposedAction): Promise<string>
     }
     await context.sync();
     deleteBackupFromDocumentSettings(action.id);
-    return `Restored ${backups.length} cell(s) and original formatting in Excel.`;
+    return `Restored ${cellBackups.length} cell(s) and original formatting in Excel.${notes.length ? ' ' + notes.join(' ') : ''}`;
   });
 }
 

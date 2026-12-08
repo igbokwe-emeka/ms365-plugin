@@ -57,7 +57,7 @@ def test_model_failure_is_reported_not_replaced(no_demo: None, monkeypatch: pyte
     async def failing_call(settings: dict[str, Any], prompt: str, recorder: Any = None) -> tuple[None, str]:
         return None, "gemini_api error (TimeoutError)"
 
-    monkeypatch.setattr(engine, "_call_gemini_or_vertex", failing_call)
+    monkeypatch.setattr(engine, "_call_gemini_api", failing_call)
     monkeypatch.setattr(engine, "get_settings", lambda: {"provider": "gemini_api", "model": "x"})
     sid = client.post("/api/sessions", json={"title": "Failing model"}).json()["id"]
     msg = client.post(
@@ -83,7 +83,7 @@ def test_live_model_qa_is_downgraded_and_citations_are_not_copied_into_cells_rea
             "gemini_api:x",
         )
 
-    monkeypatch.setattr(engine, "_call_gemini_or_vertex", model_call)
+    monkeypatch.setattr(engine, "_call_gemini_api", model_call)
     monkeypatch.setattr(engine, "get_settings", lambda: {"provider": "gemini_api", "model": "x"})
     sid = client.post("/api/sessions", json={"title": "Live model"}).json()["id"]
     msg = client.post(

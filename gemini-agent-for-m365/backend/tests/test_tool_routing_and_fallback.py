@@ -150,7 +150,7 @@ def _live_model_with_one_edit(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
     monkeypatch.setenv("GEMINI_AGENT_DEMO_MODE", "0")
-    monkeypatch.setattr(engine, "_call_gemini_or_vertex", model_call)
+    monkeypatch.setattr(engine, "_call_gemini_api", model_call)
     monkeypatch.setattr(engine, "get_settings", lambda: {"provider": "gemini_api", "model": "x"})
 
 
@@ -199,96 +199,53 @@ async def test_generate_runs_sync_client_off_the_event_loop() -> None:
 
 
 @pytest.mark.anyio
-async def test_gemini_agent_interactions_tool_loop_chains_function_results(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify _call_gemini_agent executes multi-step function_call -> function_result chained via previous_interaction_id."""
-    import json
+async def test_gemini_agent_provider_routes_to_stream_assist_never_vertex(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify provider='gemini_agent' routes directly to Gemini Enterprise StreamAssist (discoveryengine.googleapis.com)."""
     import httpx
-    from app.models import OfficeContextSnapshot
-    from app.office_tools import ToolExecutionRecorder
+    import app.gemini_enterprise as ge
 
-    requests_seen: list[dict[str, Any]] = []
+    captured: list[dict[str, Any]] = []
 
-    class FakeResp:
-        def __init__(self, data: dict[str, Any]) -> None:
-            self.status_code = 200
-            self._data = data
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append({"url": str(request.url), "headers": dict(request.headers), "body": request.content.decode()})
+        payload = '[{"answer":{"state":"SUCCEEDED","replies":[{"groundedContent":{"content":{"text":"Cell B2 is 42."}}}]},"sessionInfo":{"session":"projects/demo-proj/locations/global/collections/default_collection/engines/eng-1/sessions/s9"}}]'
+        return httpx.Response(200, text=payload, headers={"content-type": "application/json"})
 
-        def raise_for_status(self) -> None:
-            return None
-
-        def json(self) -> dict[str, Any]:
-            return self._data
-
-    class FakeAsyncClient:
-        def __init__(self, **_: Any) -> None:
-            pass
-
-        async def __aenter__(self) -> "FakeAsyncClient":
-            return self
-
-        async def __aexit__(self, *_: Any) -> None:
-            return None
-
-        async def post(self, url: str, headers: dict[str, str], json: dict[str, Any]) -> FakeResp:  # noqa: A002
-            requests_seen.append(json)
-            if len(requests_seen) == 1:
-                return FakeResp(
-                    {
-                        "id": "inter-step-1",
-                        "outputs": [
-                            {
-                                "type": "function_call",
-                                "id": "call-42",
-                                "name": "read_range",
-                                "arguments": {"sheet": "Inputs", "range_address": "B2"},
-                            }
-                        ],
-                    }
-                )
-            return FakeResp(
-                {
-                    "id": "inter-step-2",
-                    "outputs": [
-                        {
-                            "type": "text",
-                            "text": '{"content": "Cell B2 is 42.", "citations": [], "actions": []}',
-                        }
-                    ],
-                }
-            )
-
-    monkeypatch.setattr(engine, "_get_gcp_access_token", lambda: "fake-token")
-    monkeypatch.setattr(engine, "get_session_interaction_id", lambda _sid: "")
-    saved_ids: list[str] = []
-    monkeypatch.setattr(engine, "set_session_interaction_id", lambda _sid, iid: saved_ids.append(iid))
-    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
-
-    async def live_caller(_sid: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
-        assert tool == "read_range"
-        return {"ok": True, "sheet": args["sheet"], "range_address": "Inputs!B2", "values": [[42]]}
-
-    recorder = ToolExecutionRecorder(
-        session_id="s1",
-        live_caller=live_caller,
-        active_context=OfficeContextSnapshot(host_app="excel", file_name="M.xlsx"),
-        all_snapshots={},
+    monkeypatch.setenv("GEMINI_AGENT_DEMO_MODE", "0")
+    monkeypatch.setattr(ge, "HTTP_TRANSPORT", httpx.MockTransport(handler))
+    monkeypatch.setattr(
+        engine,
+        "get_settings",
+        lambda: {
+            "provider": "gemini_agent",
+            "gcp_project": "demo-proj",
+            "gcp_project_number": "9876543210",
+            "discovery_engine_id": "eng-1",
+            "discovery_location": "global",
+            "gemini_agent_id": "custom-agent-1",
+            "zero_data_retention": False,
+        },
     )
-    parsed, label = await engine._call_gemini_agent(
-        {"gcp_project": "demo-proj", "gcp_location": "global", "model": "gemini-3.8-flash"},
-        "s1",
-        "What is in B2?",
-        recorder=recorder,
+
+    async def user_tok() -> str:
+        return "user-oauth-tok"
+
+    msg, _ = await engine.run_gemini_agent_turn(
+        session_id="s-assist-1",
+        prompt="What is in B2?",
+        host_app="excel",
+        context=_SNAPSHOT,
+        user_id="analyst@firm.com",
+        user_access_token=user_tok,
+        time_zone="America/New_York",
     )
-    assert parsed is not None
-    assert "42" in parsed["content"]
-    assert label.startswith("gemini_agent:demo-proj/gemini-3.8-flash")
-    assert len(requests_seen) == 2
-    assert "tools" in requests_seen[0]
-    assert requests_seen[1]["previous_interaction_id"] == "inter-step-1"
-    assert requests_seen[1]["input"][0]["type"] == "function_result"
-    assert requests_seen[1]["input"][0]["call_id"] == "call-42"
-    # Only the interaction that ended in text is persisted (no dangling function_call chain).
-    assert saved_ids == ["inter-step-2"]
-    assert all("system_instruction" in r for r in requests_seen)
-    assert len(recorder.cells_read) == 1
-    assert recorder.cells_read[0].ref == "Inputs!B2"
+    assert "42" in msg.content
+    assert msg.provider_used == "gemini_enterprise:eng-1/custom-agent-1"
+    assert len(captured) == 1
+    assert captured[0]["url"] == (
+        "https://discoveryengine.googleapis.com/v1/projects/demo-proj/locations/global/"
+        "collections/default_collection/engines/eng-1/assistants/default_assistant:streamAssist"
+    )
+    assert "aiplatform" not in captured[0]["url"]
+    assert captured[0]["headers"]["authorization"] == "Bearer user-oauth-tok"
+    assert captured[0]["headers"]["x-goog-user-project"] == "9876543210"

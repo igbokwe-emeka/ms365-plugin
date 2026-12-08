@@ -63,10 +63,13 @@ def demo_mode_enabled() -> bool:
     return _env_flag("GEMINI_AGENT_DEMO_MODE")
 
 
+_VALID_PROVIDERS = {"gemini_enterprise", "gemini_agent", "gemini_api", "local_sandbox"}
+
+
 def _infer_default_provider() -> str:
     explicit = os.environ.get("GEMINI_AGENT_PROVIDER", "").strip()
     if explicit:
-        return explicit
+        return explicit if explicit in _VALID_PROVIDERS else "gemini_enterprise"
     if os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip() and os.environ.get("DISCOVERY_ENGINE_ID", "").strip():
         return "gemini_enterprise"
     if os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip():
@@ -78,16 +81,17 @@ def _infer_default_provider() -> str:
 
 DEFAULT_SETTINGS = {
     "provider": _infer_default_provider(),
-    "model": os.environ.get("GEMINI_AGENT_MODEL", "gemini-2.5-pro"),
+    "model": os.environ.get("GEMINI_AGENT_MODEL", "gemini-3.1-pro-preview"),
     "gemini_api_key": os.environ.get("GEMINI_API_KEY", ""),
     "gcp_project": os.environ.get("GOOGLE_CLOUD_PROJECT", ""),
+    "gcp_project_number": os.environ.get("GOOGLE_CLOUD_PROJECT_NUMBER", ""),
     "gcp_location": os.environ.get("GOOGLE_CLOUD_LOCATION", "global"),
     "gemini_agent_id": os.environ.get("GEMINI_AGENT_ID", ""),
     "discovery_engine_id": os.environ.get("DISCOVERY_ENGINE_ID", ""),
-    "discovery_location": os.environ.get("DISCOVERY_LOCATION", "global"),
-    # Gemini Enterprise agent (e.g. Sobi) that StreamAssist routes to via agentsSpec; empty = default assistant.
-    "gemini_enterprise_agent_id": os.environ.get("GEMINI_ENTERPRISE_AGENT_ID", ""),
-    "zero_data_retention": True,
+    "discovery_location": os.environ.get("DISCOVERY_LOCATION", "") or os.environ.get("GOOGLE_CLOUD_LOCATION", "global"),
+    # Gemini Enterprise agent that StreamAssist routes to via agentsSpec; empty = default assistant.
+    "gemini_enterprise_agent_id": os.environ.get("GEMINI_ENTERPRISE_AGENT_ID", "") or os.environ.get("GEMINI_AGENT_ID", ""),
+    "zero_data_retention": _env_flag("GEMINI_AGENT_ZERO_DATA_RETENTION"),
     "require_human_approval": True,
     "execution_mode": "step_by_step",
 }
